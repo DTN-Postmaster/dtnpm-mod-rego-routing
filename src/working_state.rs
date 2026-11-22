@@ -16,6 +16,9 @@ use time::OffsetDateTime;
 pub const WORKING_STATE_SCHEMA_SQL: &str =
     include_str!("../migrations/0002_bundle_working_state.sql");
 
+/// SQLite migration for persistent bounded Rego decision audit log.
+pub const DECISION_LOG_SCHEMA_SQL: &str = include_str!("../migrations/0003_decision_audit_log.sql");
+
 /// Hard upper bound on working-state retention (30 days in milliseconds, CRA anti-DoS).
 pub const MAX_WORKING_STATE_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
@@ -86,9 +89,10 @@ impl WorkingStateStore {
         Self { conn }
     }
 
-    /// Runs working-state SQLite table migrations idempotently.
+    /// Runs working-state and decision-audit SQLite table migrations idempotently.
     pub fn migrate(conn: &Connection) -> anyhow::Result<()> {
         conn.execute_batch(WORKING_STATE_SCHEMA_SQL)?;
+        conn.execute_batch(DECISION_LOG_SCHEMA_SQL)?;
         Ok(())
     }
 
@@ -284,6 +288,95 @@ impl WorkingStateStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("Database lock poisoned during enforce_caps"))?;
         enforce_caps_locked(&conn, max_seen, max_state)
+    }
+
+    /// Loads up to `max_entries` recent Rego decision audit entries ordered newest first.
+    pub fn load_decision_log(
+        &self,
+        max_entries: usize,
+    ) -> anyhow::Result<Vec<crate::engine::DecisionAuditEntry>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Database lock poisoned during load_decision_log"))?;
+        let cap = i64::try_from(max_entries.max(10)).unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare(
+            "SELECT id, timestamp, phase, bundle_id, source, destination, peer_eid, action, reason, route_key
+             FROM rego_decision_log
+             ORDER BY id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![cap], |row| {
+            let raw_id: i64 = row.get(0)?;
+            Ok(crate::engine::DecisionAuditEntry {
+                id: u64::try_from(raw_id).unwrap_or(0),
+                timestamp: row.get(1)?,
+                phase: row.get(2)?,
+                bundle_id: row.get(3)?,
+                source: row.get(4)?,
+                destination: row.get(5)?,
+                peer_eid: row.get(6)?,
+                action: row.get(7)?,
+                reason: row.get(8)?,
+                route_key: row.get(9)?,
+            })
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row?);
+        }
+        Ok(entries)
+    }
+
+    /// Persists a Rego decision audit entry and trims the log to `max_entries`.
+    pub fn append_decision_audit(
+        &self,
+        entry: &crate::engine::DecisionAuditEntry,
+        max_entries: usize,
+    ) -> anyhow::Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Database lock poisoned during append_decision_audit"))?;
+        let id_i64 = i64::try_from(entry.id).unwrap_or(i64::MAX);
+        conn.execute(
+            "INSERT OR REPLACE INTO rego_decision_log
+             (id, timestamp, phase, bundle_id, source, destination, peer_eid, action, reason, route_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                id_i64,
+                entry.timestamp,
+                entry.phase,
+                entry.bundle_id,
+                entry.source,
+                entry.destination,
+                entry.peer_eid,
+                entry.action,
+                entry.reason,
+                entry.route_key,
+            ],
+        )?;
+        let cap = i64::try_from(max_entries.max(10)).unwrap_or(i64::MAX);
+        conn.execute(
+            "DELETE FROM rego_decision_log
+             WHERE id NOT IN (
+                 SELECT id FROM rego_decision_log
+                 ORDER BY id DESC
+                 LIMIT ?1
+             )",
+            params![cap],
+        )?;
+        Ok(())
+    }
+
+    /// Clears all persisted Rego decision audit entries.
+    pub fn clear_decision_log(&self) -> anyhow::Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Database lock poisoned during clear_decision_log"))?;
+        conn.execute("DELETE FROM rego_decision_log", [])?;
+        Ok(())
     }
 }
 

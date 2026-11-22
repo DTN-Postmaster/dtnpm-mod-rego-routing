@@ -380,13 +380,18 @@ impl RegoRoutingEngine {
     /// Attaches a persistent [`WorkingStateStore`] and hydrates in-memory caches
     /// from SQLite before Hardy BPA recovery starts.
     pub fn attach_working_store(&self, store: WorkingStateStore) -> anyhow::Result<()> {
-        let (max_seen, max_spray) = {
+        let (max_seen, max_spray, max_audit) = {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-            (guard.config.max_seen_cache, guard.config.max_spray_tracker)
+            (
+                guard.config.max_seen_cache,
+                guard.config.max_spray_tracker,
+                guard.config.max_audit_entries,
+            )
         };
 
         let now_ms = now_unix_ms();
         let snapshot = store.load_snapshot(now_ms, max_seen, max_spray)?;
+        let audit_entries = store.load_decision_log(max_audit)?;
 
         {
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
@@ -409,6 +414,15 @@ impl RegoRoutingEngine {
             for key in snapshot.delivered_local {
                 guard.delivered_local.insert(key);
             }
+
+            let next_id = audit_entries
+                .iter()
+                .map(|e| e.id)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            guard.next_audit_id = next_id.max(1);
+            guard.decision_log = VecDeque::from(audit_entries);
         }
 
         let mut store_guard = self
@@ -919,7 +933,8 @@ impl RegoRoutingEngine {
         let mut persist_seen = false;
         let mut persist_quota: Option<u32> = None;
         let mut persist_prev_peer: Option<String> = None;
-        let (max_seen, max_spray) = if commit_state || should_audit {
+        let mut persist_audit: Option<DecisionAuditEntry> = None;
+        let (max_seen, max_spray, max_audit) = if commit_state || should_audit {
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
             if commit_state && (decision.action == "ACCEPT" || decision.action == "DELIVER_LOCAL") {
                 guard.seen_cache.insert(canonical_id.clone());
@@ -937,7 +952,7 @@ impl RegoRoutingEngine {
                 }
             }
             if should_audit {
-                push_audit_locked(
+                persist_audit = Some(push_audit_locked(
                     &mut guard,
                     "ingress",
                     &canonical_id,
@@ -947,14 +962,21 @@ impl RegoRoutingEngine {
                     &decision.action,
                     &decision.reason,
                     decision.route_key.clone(),
-                );
+                ));
             }
-            (guard.config.max_seen_cache, guard.config.max_spray_tracker)
+            (
+                guard.config.max_seen_cache,
+                guard.config.max_spray_tracker,
+                guard.config.max_audit_entries,
+            )
         } else {
-            (0, 0)
+            (0, 0, 0)
         };
 
-        if (persist_seen || persist_quota.is_some() || persist_prev_peer.is_some())
+        if (persist_seen
+            || persist_quota.is_some()
+            || persist_prev_peer.is_some()
+            || persist_audit.is_some())
             && let Some(store) = self.current_working_store()
         {
             let now_ms = now_unix_ms();
@@ -980,6 +1002,11 @@ impl RegoRoutingEngine {
                 )
             {
                 warn!(bundle_id = %canonical_id, "Failed to persist previous-node peer delivery: {err}");
+            }
+            if let Some(entry) = persist_audit
+                && let Err(err) = store.append_decision_audit(&entry, max_audit)
+            {
+                warn!(bundle_id = %canonical_id, "Failed to persist ingress audit log: {err}");
             }
         }
 
@@ -1161,7 +1188,7 @@ impl RegoRoutingEngine {
 
         let mut persist_peer: Option<String> = None;
         let mut persist_quota: Option<u32> = None;
-        let max_spray = {
+        let (max_spray, max_audit, audit_entry) = {
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
             if !matches!(decision.action.as_str(), "DROP" | "SKIP") {
                 let peer_str = next_hop.to_string();
@@ -1178,7 +1205,7 @@ impl RegoRoutingEngine {
                     persist_quota = Some(local_q);
                 }
             }
-            push_audit_locked(
+            let entry = push_audit_locked(
                 &mut guard,
                 "egress",
                 &canonical_id,
@@ -1189,35 +1216,42 @@ impl RegoRoutingEngine {
                 &decision.reason,
                 None,
             );
-            guard.config.max_spray_tracker
+            (
+                guard.config.max_spray_tracker,
+                guard.config.max_audit_entries,
+                entry,
+            )
         };
 
-        if (persist_peer.is_some() || persist_quota.is_some())
-            && let Some(store) = self.current_working_store()
-        {
-            let now_ms = now_unix_ms();
-            let expires_at_ms = compute_bundle_expiry_ms(bundle, Some(metadata), now_ms);
-            if let Some(peer_str) = persist_peer
-                && let Err(err) = store.record_delivered_peer(
-                    &canonical_id,
-                    &peer_str,
-                    expires_at_ms,
-                    now_ms,
-                    max_spray,
-                )
-            {
-                warn!(bundle_id = %canonical_id, "Failed to persist egress delivered peer: {err}");
+        if let Some(store) = self.current_working_store() {
+            if persist_peer.is_some() || persist_quota.is_some() {
+                let now_ms = now_unix_ms();
+                let expires_at_ms = compute_bundle_expiry_ms(bundle, Some(metadata), now_ms);
+                if let Some(peer_str) = persist_peer
+                    && let Err(err) = store.record_delivered_peer(
+                        &canonical_id,
+                        &peer_str,
+                        expires_at_ms,
+                        now_ms,
+                        max_spray,
+                    )
+                {
+                    warn!(bundle_id = %canonical_id, "Failed to persist egress delivered peer: {err}");
+                }
+                if let Some(local_q) = persist_quota
+                    && let Err(err) = store.upsert_spray_quota(
+                        &canonical_id,
+                        local_q,
+                        expires_at_ms,
+                        now_ms,
+                        max_spray,
+                    )
+                {
+                    warn!(bundle_id = %canonical_id, "Failed to persist egress Spray quota: {err}");
+                }
             }
-            if let Some(local_q) = persist_quota
-                && let Err(err) = store.upsert_spray_quota(
-                    &canonical_id,
-                    local_q,
-                    expires_at_ms,
-                    now_ms,
-                    max_spray,
-                )
-            {
-                warn!(bundle_id = %canonical_id, "Failed to persist egress Spray quota: {err}");
+            if let Err(err) = store.append_decision_audit(&audit_entry, max_audit) {
+                warn!(bundle_id = %canonical_id, "Failed to persist egress audit log: {err}");
             }
         }
 
@@ -1230,10 +1264,17 @@ impl RegoRoutingEngine {
         guard.decision_log.iter().cloned().collect()
     }
 
-    /// Clears the in-memory decision audit ring buffer.
+    /// Clears the in-memory and persisted decision audit ring buffer.
     pub fn clear_decision_log(&self) {
-        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-        guard.decision_log.clear();
+        {
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            guard.decision_log.clear();
+        }
+        if let Some(store) = self.current_working_store()
+            && let Err(err) = store.clear_decision_log()
+        {
+            warn!("Failed to clear persisted decision audit log: {err}");
+        }
     }
 }
 
@@ -1262,14 +1303,14 @@ fn push_audit_locked(
     action: &str,
     reason: &str,
     route_key: Option<String>,
-) {
+) -> DecisionAuditEntry {
     let cap = state.config.max_audit_entries.max(10);
     while state.decision_log.len() >= cap {
         state.decision_log.pop_back();
     }
     let id = state.next_audit_id;
     state.next_audit_id = state.next_audit_id.saturating_add(1);
-    state.decision_log.push_front(DecisionAuditEntry {
+    let entry = DecisionAuditEntry {
         id,
         timestamp: OffsetDateTime::now_utc().unix_timestamp(),
         phase: phase.to_string(),
@@ -1280,7 +1321,9 @@ fn push_audit_locked(
         action: action.to_string(),
         reason: reason.to_string(),
         route_key,
-    });
+    };
+    state.decision_log.push_front(entry.clone());
+    entry
 }
 
 fn wildcard_match(pattern: &str, text: &str) -> bool {

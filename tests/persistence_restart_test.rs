@@ -620,3 +620,113 @@ decide := {"action": "WAIT"} if {
         assert_eq!(decision.action, "WAIT");
     }
 }
+
+#[test]
+fn decision_audit_log_survives_restart_bounded_and_clearable() {
+    use hardy_bpv7::reader::PlainReader;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let app_dir = temp.path().join("app");
+    std::fs::create_dir_all(&app_dir).expect("mkdir app");
+
+    let max_entries = 12;
+    let first_max_id: u64;
+
+    // --- Run 1: record 18 decisions -> bounded to 12 in memory & SQLite ---
+    {
+        let storage1 = InternalStorage::new_disk(&app_dir).expect("app storage 1");
+        let cfg1 = RegoRoutingConfig {
+            local_eid: "dtn://audit-node/".to_string(),
+            node_eids: vec!["dtn://audit-node/".to_string()],
+            max_audit_entries: max_entries,
+            ..Default::default()
+        };
+        let module1 = RegoRoutingModule::with_config(cfg1).expect("module 1");
+        module1
+            .attach_storage(storage1.connection())
+            .expect("attach storage 1");
+
+        let meta = hardy_bpa::bundle::BundleMetadata::originated();
+        for seq in 1..=18_u64 {
+            let (bundle, raw) = Builder::new(
+                format!("dtn://src-{seq}/app").parse().expect("src"),
+                "dtn://dest/app".parse().expect("dst"),
+            )
+            .with_payload(Cow::Borrowed(b"audit"))
+            .build(CreationTimestamp::now())
+            .expect("build bundle");
+            let reader = PlainReader {
+                blocks: &bundle.blocks,
+                source_data: &raw,
+            };
+            module1
+                .engine()
+                .evaluate_ingress_bundle(&bundle, &reader, &meta, true)
+                .expect("eval ingress");
+        }
+
+        let log1 = module1.engine().decision_log();
+        assert_eq!(log1.len(), max_entries);
+        first_max_id = log1[0].id;
+        assert!(log1[0].id > log1[max_entries - 1].id);
+    }
+
+    // --- Run 2: restart hydrates the 12 newest decisions and continues monotonic IDs ---
+    {
+        let storage2 = InternalStorage::new_disk(&app_dir).expect("app storage 2");
+        let cfg2 = RegoRoutingConfig {
+            local_eid: "dtn://audit-node/".to_string(),
+            node_eids: vec!["dtn://audit-node/".to_string()],
+            max_audit_entries: max_entries,
+            ..Default::default()
+        };
+        let module2 = RegoRoutingModule::with_config(cfg2).expect("module 2");
+        module2
+            .attach_storage(storage2.connection())
+            .expect("attach storage 2");
+
+        let log2 = module2.engine().decision_log();
+        assert_eq!(log2.len(), max_entries);
+        assert_eq!(log2[0].id, first_max_id);
+
+        let meta = hardy_bpa::bundle::BundleMetadata::originated();
+        let (bundle, raw) = Builder::new(
+            "dtn://src-after-restart/app".parse().expect("src"),
+            "dtn://dest/app".parse().expect("dst"),
+        )
+        .with_payload(Cow::Borrowed(b"audit-2"))
+        .build(CreationTimestamp::now())
+        .expect("build bundle");
+        let reader = PlainReader {
+            blocks: &bundle.blocks,
+            source_data: &raw,
+        };
+        module2
+            .engine()
+            .evaluate_ingress_bundle(&bundle, &reader, &meta, true)
+            .expect("eval ingress after restart");
+
+        let log2_after = module2.engine().decision_log();
+        assert_eq!(log2_after.len(), max_entries);
+        assert!(log2_after[0].id > first_max_id);
+
+        module2.engine().clear_decision_log();
+        assert!(module2.engine().decision_log().is_empty());
+    }
+
+    // --- Run 3: restart after clear remains empty ---
+    {
+        let storage3 = InternalStorage::new_disk(&app_dir).expect("app storage 3");
+        let cfg3 = RegoRoutingConfig {
+            local_eid: "dtn://audit-node/".to_string(),
+            node_eids: vec!["dtn://audit-node/".to_string()],
+            max_audit_entries: max_entries,
+            ..Default::default()
+        };
+        let module3 = RegoRoutingModule::with_config(cfg3).expect("module 3");
+        module3
+            .attach_storage(storage3.connection())
+            .expect("attach storage 3");
+        assert!(module3.engine().decision_log().is_empty());
+    }
+}

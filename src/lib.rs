@@ -32,7 +32,9 @@ pub use filter::{
 };
 pub use policy::{DesiredRoute, PolicySources, PolicySuite, RegoDecision, RibDecision};
 pub use rib::RegoRib;
-pub use working_state::{WORKING_STATE_SCHEMA_SQL, WorkingStateSnapshot, WorkingStateStore};
+pub use working_state::{
+    DECISION_LOG_SCHEMA_SQL, WORKING_STATE_SCHEMA_SQL, WorkingStateSnapshot, WorkingStateStore,
+};
 
 use crate::routes::RegoRouteState;
 

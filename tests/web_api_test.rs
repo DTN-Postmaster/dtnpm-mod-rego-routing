@@ -119,7 +119,23 @@ async fn web_api_blacklist_policy_and_decisions_lifecycle() {
     assert_eq!(module.engine().config().hop_limit, 12);
     assert_eq!(module.engine().config().treb_block_type, 205);
 
-    // 9. Decisions endpoint responds 200 OK
+    // 9. Decisions endpoint responds 200 OK and POST /decisions/clear clears SQLite + memory
     let dec_res = srv.get("/api/rego_routing/v1/decisions").await;
     assert_eq!(dec_res.status(), StatusCode::OK);
+
+    let clear_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/rego_routing/v1/decisions/clear")
+        .body(Body::empty())
+        .expect("build clear req");
+    let clear_res = srv.oneshot(clear_req).await;
+    assert_eq!(clear_res.status(), StatusCode::NO_CONTENT);
+
+    let dec_after = srv.get("/api/rego_routing/v1/decisions").await;
+    assert_eq!(dec_after.status(), StatusCode::OK);
+    let dec_bytes = axum::body::to_bytes(dec_after.into_body(), 1024 * 1024)
+        .await
+        .expect("dec body");
+    let dec_json: Vec<Value> = serde_json::from_slice(&dec_bytes).expect("dec json");
+    assert!(dec_json.is_empty());
 }
