@@ -64,6 +64,7 @@ spray_wait_active if {
 	not peer_is_destination
 	not split_horizon_skip
 	not hop_limit_drop
+	not peer_is_aprs_strict_hop
 	not aprs_strict_mismatch
 	helpers.has_spray_block(input.bundle)
 }
@@ -102,37 +103,22 @@ decision := {
 	hop_limit_drop
 }
 
-aprs_expected_strict_next_hop(traj, node) := hop.target_id if {
-	hop := helpers.get_active_hop(traj)
-	helpers.is_strict_hop(hop)
-	not helpers.is_strict_match(hop, node)
-} else := next_hop.target_id if {
-	cur := helpers.get_active_hop(traj)
-	helpers.is_strict_hop(cur)
-	helpers.is_strict_match(cur, node)
-	idx := traj.active_hop_index + 1
-	idx < count(traj.path_elements)
-	next_hop := traj.path_elements[idx]
-	helpers.is_strict_hop(next_hop)
-}
-
-is_eid_string(s) if {
-	startswith(s, "dtn://")
-}
-
-is_eid_string(s) if {
-	startswith(s, "ipn:")
+peer_is_aprs_strict_hop if {
+	helpers.has_aprs_trajectory(input.bundle)
+	traj := helpers.get_trajectory_payload(input.bundle)
+	expected := helpers.aprs_expected_strict_next_hop(traj, input.node)
+	helpers.strict_target_matches_peer(expected, input.contact.peer_eid)
 }
 
 aprs_strict_mismatch if {
 	not peer_is_destination
 	not split_horizon_skip
 	not hop_limit_drop
+	not helpers.has_spray_block(input.bundle)
 	helpers.has_aprs_trajectory(input.bundle)
 	traj := helpers.get_trajectory_payload(input.bundle)
-	expected := aprs_expected_strict_next_hop(traj, input.node)
-	is_eid_string(expected)
-	not helpers.is_same_node(expected, input.contact.peer_eid)
+	expected := helpers.aprs_expected_strict_next_hop(traj, input.node)
+	not helpers.strict_target_matches_peer(expected, input.contact.peer_eid)
 }
 
 # 3b. APRS strict next-hop mismatch: skip peers not matching active strict target.

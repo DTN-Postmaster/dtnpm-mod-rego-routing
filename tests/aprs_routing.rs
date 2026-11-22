@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dtnpm_core::mesh_blocks::{HopCountInfo, apply_routing_extensions, extract_routing_extensions};
-use dtnpm_mod_rego_routing::{RegoRoutingConfig, RegoRoutingModule};
+use dtnpm_mod_rego_routing::{RegoRib, RegoRoutingConfig, RegoRoutingModule, build_filter_pack};
 use dtnpm_web_core::module::WebModule;
 use hardy_async::async_trait;
 use hardy_async::sync::spin::Once;
@@ -543,5 +543,420 @@ async fn aprs_multi_hop_divergent_per_bundle_paths_simulation() {
     assert_eq!(
         visited_2,
         vec!["dtn://stata/", "dtn://statf/", "dtn://statd/"]
+    );
+}
+
+async fn start_plain_node_with_route(node_id_str: &str, pattern: &str, next_hop: &str) -> Arc<Bpa> {
+    let node_id: NodeId = node_id_str.parse().expect("valid node id");
+    let static_agent = Arc::new(hardy_bpa::routing::StaticRoutingAgent::new(&[(
+        pattern.parse().expect("valid pattern"),
+        hardy_bpa::routing::RouteAction::Via(next_hop.parse().expect("valid next hop")),
+        100,
+    )]));
+    let bpa = Arc::new(
+        Bpa::builder()
+            .node_ids([node_id].as_slice().try_into().expect("node ids"))
+            .routing_agent("static".to_string(), static_agent)
+            .build()
+            .await
+            .expect("plain bpa build"),
+    );
+    bpa.start(false).await;
+    bpa
+}
+
+async fn start_combined_rib_node(
+    callsign: &str,
+    node_id_str: &str,
+    custom_routing: &str,
+) -> (Arc<Bpa>, Arc<RegoRoutingModule>) {
+    let node_id: NodeId = node_id_str.parse().expect("valid node id");
+    let cfg = RegoRoutingConfig {
+        local_eid: node_id_str.to_string(),
+        node_eids: vec![node_id_str.to_string()],
+        callsign: Some(callsign.to_string()),
+        record_treb: true,
+        custom_routing_rego: Some(custom_routing.to_string()),
+        ..Default::default()
+    };
+    let module = Arc::new(RegoRoutingModule::with_config(cfg).expect("rego module"));
+    let engine = module.engine().clone();
+    let bpa = Arc::new(
+        Bpa::builder()
+            .status_reports(false)
+            .node_ids([node_id].as_slice().try_into().expect("node ids"))
+            .poll_channel_depth(NonZeroU64::new(16).expect("nz").try_into().expect("nz"))
+            .add_filters(build_filter_pack(module.engine().clone()))
+            .routing_agent("rego_routing".to_string(), module.routing_agent().clone())
+            .rib(move |default_rib| Arc::new(RegoRib::new(default_rib, engine)))
+            .build()
+            .await
+            .expect("combined rib bpa build"),
+    );
+    bpa.start(false).await;
+    (bpa, module)
+}
+
+async fn connect_observed_outbound_peer(
+    bpa: &Bpa,
+    module: &RegoRoutingModule,
+    cla_name: &str,
+    peer_node_id: &str,
+) -> MpscReceiver<Bytes> {
+    let (cla, rx) = MockCla::new();
+    let observed: Arc<dyn Cla> = dtnpm_core::cla_observer::ObservedCla::wrap(
+        cla_name,
+        "mock",
+        cla.clone(),
+        module.engine().clone(),
+    );
+    bpa.register_cla(cla_name.to_string(), observed, None, ClaInit::default())
+        .await
+        .expect("register observed outbound cla");
+    let peer: NodeId = peer_node_id.parse().expect("valid peer node id");
+    cla.sink
+        .get()
+        .expect("outbound cla sink")
+        .add_peer(
+            ClaAddress::Private(Bytes::from(peer_node_id.as_bytes().to_vec())),
+            &[peer],
+        )
+        .await
+        .expect("add_peer");
+    rx
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aprs_unmodified_path_at_b_fast_forwards_to_c_with_factual_treb() {
+    // Sub-test 1: Bundle with APRS path "STATA,STATB,STATC" arrives unmodified at STATB
+    // (bypassing STATA directly from SRC), while STATB is connected to BOTH STATA and STATC.
+    let bpa_b = start_rego_node("STATB", "dtn://statb/").await;
+    let bpa_c = start_rego_node("STATC", "dtn://statc/").await;
+    let bpa_d = start_rego_node("STATD", "dtn://statd/").await;
+
+    let cla_b_in = register_inbound_cla(&bpa_b, "cla_b_in").await;
+    let cla_c_in = register_inbound_cla(&bpa_c, "cla_c_in").await;
+    let cla_d_in = register_inbound_cla(&bpa_d, "cla_d_in").await;
+
+    let mut rx_b_to_a = connect_outbound_peer(&bpa_b, "b_to_a", "dtn://stata/").await;
+    let mut rx_b_to_c = connect_outbound_peer(&bpa_b, "b_to_c", "dtn://statc/").await;
+    let mut rx_c_to_d = connect_outbound_peer(&bpa_c, "c_to_d", "dtn://statd/").await;
+
+    let (delivered_tx, mut delivered_rx) = channel(4);
+    bpa_d
+        .register_service(
+            ServiceId::Dtn("files".into()),
+            Arc::new(MockFileService {
+                sink: Once::new(),
+                delivered_tx,
+            }),
+        )
+        .await
+        .expect("register files on STATD");
+
+    let wire_1 = build_aprs_bundle(
+        "dtn://src/app",
+        "dtn://statd/files",
+        "STATA,STATB,STATC",
+        10,
+        b"bypass-A-payload",
+    );
+    dispatch_bundle(&cla_b_in, Some("dtn://src/"), wire_1).await;
+
+    let at_c = timeout(Duration::from_secs(5), rx_b_to_c.recv())
+        .await
+        .expect("STATB -> STATC timeout")
+        .expect("rx_b_to_c closed");
+    assert!(
+        rx_b_to_a.try_recv().is_err(),
+        "STATB must NOT forward backwards to STATA"
+    );
+
+    let parsed_c_in = parse(at_c.clone()).expect("parse at C");
+    let ext_c_in = extract_routing_extensions(&parsed_c_in.bundle, &parsed_c_in.data);
+    assert_eq!(
+        ext_c_in.aprs_path_formatted.as_deref(),
+        Some("STATA,STATB*,STATC"),
+        "STATB must mark only STATB* and leave STATA unmarked"
+    );
+    assert_eq!(
+        ext_c_in
+            .mesh_routing
+            .as_ref()
+            .and_then(|m| m.trajectory_control.as_ref())
+            .map(|t| t.active_hop_index),
+        Some(2)
+    );
+
+    dispatch_bundle(&cla_c_in, Some("dtn://statb/"), at_c).await;
+    let at_d = timeout(Duration::from_secs(5), rx_c_to_d.recv())
+        .await
+        .expect("STATC -> STATD timeout")
+        .expect("rx_c_to_d closed");
+    dispatch_bundle(&cla_d_in, Some("dtn://statc/"), at_d).await;
+
+    let delivered_1 = timeout(Duration::from_secs(5), delivered_rx.recv())
+        .await
+        .expect("STATD delivery timeout")
+        .expect("delivered_rx closed");
+    let parsed_1 = parse(delivered_1).expect("parse delivered 1");
+    let ext_1 = extract_routing_extensions(&parsed_1.bundle, &parsed_1.data);
+    assert_eq!(
+        ext_1.aprs_path_formatted.as_deref(),
+        Some("STATA,STATB*,STATC*")
+    );
+    let treb_1 = ext_1.treb.expect("TREB present");
+    let visited_1: Vec<&str> = treb_1.hops.iter().map(|h| h.node_eid.as_str()).collect();
+    assert_eq!(
+        visited_1,
+        vec!["dtn://statb/", "dtn://statc/"],
+        "TREB must remain strictly factual (STATA was bypassed)"
+    );
+
+    // Sub-test 2: Plain non-APRS Hardy BPA relay STATA forwards without mutating APRS/TREB,
+    // then Rego-enabled STATB receives unmodified path from STATA and forwards to STATC.
+    let bpa_a_plain =
+        start_plain_node_with_route("dtn://stata/", "dtn://statd/**", "dtn://statb/").await;
+    let cla_a_in = register_inbound_cla(&bpa_a_plain, "cla_a_in").await;
+    let mut rx_a_to_b = connect_outbound_peer(&bpa_a_plain, "a_to_b", "dtn://statb/").await;
+
+    let wire_2 = build_aprs_bundle(
+        "dtn://src/app",
+        "dtn://statd/files",
+        "STATA,STATB,STATC",
+        10,
+        b"plain-A-relay-payload",
+    );
+    dispatch_bundle(&cla_a_in, Some("dtn://src/"), wire_2).await;
+
+    let from_a_to_b = timeout(Duration::from_secs(5), rx_a_to_b.recv())
+        .await
+        .expect("plain STATA -> STATB timeout")
+        .expect("rx_a_to_b closed");
+    dispatch_bundle(&cla_b_in, Some("dtn://stata/"), from_a_to_b).await;
+
+    let b2_at_c = timeout(Duration::from_secs(5), rx_b_to_c.recv())
+        .await
+        .expect("STATB -> STATC subtest 2 timeout")
+        .expect("rx_b_to_c closed");
+    assert!(
+        rx_b_to_a.try_recv().is_err(),
+        "STATB must NOT bounce bundle back to plain STATA"
+    );
+    dispatch_bundle(&cla_c_in, Some("dtn://statb/"), b2_at_c).await;
+
+    let b2_at_d = timeout(Duration::from_secs(5), rx_c_to_d.recv())
+        .await
+        .expect("STATC -> STATD subtest 2 timeout")
+        .expect("rx_c_to_d closed");
+    dispatch_bundle(&cla_d_in, Some("dtn://statc/"), b2_at_d).await;
+
+    let delivered_2 = timeout(Duration::from_secs(5), delivered_rx.recv())
+        .await
+        .expect("STATD delivery 2 timeout")
+        .expect("delivered_rx closed");
+    let parsed_2 = parse(delivered_2).expect("parse delivered 2");
+    let ext_2 = extract_routing_extensions(&parsed_2.bundle, &parsed_2.data);
+    assert_eq!(
+        ext_2.hop_count,
+        Some(HopCountInfo {
+            count: 3,
+            limit: 10
+        }),
+        "Plain STATA + STATB + STATC must increment hop_count to 3/10"
+    );
+    assert_eq!(
+        ext_2.aprs_path_formatted.as_deref(),
+        Some("STATA,STATB*,STATC*")
+    );
+    let treb_2 = ext_2.treb.expect("TREB present");
+    let visited_2: Vec<&str> = treb_2.hops.iter().map(|h| h.node_eid.as_str()).collect();
+    assert_eq!(
+        visited_2,
+        vec!["dtn://statb/", "dtn://statc/"],
+        "TREB only records nodes that actually wrote TREB (plain STATA did not)"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_aprs_and_spray_and_wait_bypass_precedence_and_post_path_fallback() {
+    let combined_rego = include_str!("../policies/aprs-spray-and-wait-routing.rego");
+
+    let (bpa_src, mod_src) = start_combined_rib_node("SRC", "dtn://src/", combined_rego).await;
+    let (bpa_b, mod_b) = start_combined_rib_node("STATB", "dtn://statb/", combined_rego).await;
+    let (bpa_c, mod_c) = start_combined_rib_node("STATC", "dtn://statc/", combined_rego).await;
+    let (bpa_r, mod_r) = start_combined_rib_node("STATR", "dtn://statr/", combined_rego).await;
+    let bpa_dst = start_rego_node("DEST", "dtn://dest-node/").await;
+
+    let cla_src_in = register_inbound_cla(&bpa_src, "cla_src_in").await;
+    let cla_b_in = register_inbound_cla(&bpa_b, "cla_b_in").await;
+    let cla_c_in = register_inbound_cla(&bpa_c, "cla_c_in").await;
+    let cla_r_in = register_inbound_cla(&bpa_r, "cla_r_in").await;
+    let cla_dst_in = register_inbound_cla(&bpa_dst, "cla_dst_in").await;
+
+    // SRC only sees STATB (STATA is offline) -> Spray-and-Wait fallback sends unmodified APRS path to STATB
+    let mut rx_src_to_b =
+        connect_observed_outbound_peer(&bpa_src, &mod_src, "src_to_b", "dtn://statb/").await;
+    // STATB sees both STATC and STATR -> APRS strict hop STATC must win with L preserved
+    let mut rx_b_to_c =
+        connect_observed_outbound_peer(&bpa_b, &mod_b, "b_to_c", "dtn://statc/").await;
+    let mut rx_b_to_r =
+        connect_observed_outbound_peer(&bpa_b, &mod_b, "b_to_r", "dtn://statr/").await;
+    // STATC sees STATR (dest-node offline) -> SnW takes over after APRS path completes
+    let mut rx_c_to_r =
+        connect_observed_outbound_peer(&bpa_c, &mod_c, "c_to_r", "dtn://statr/").await;
+    // STATR sees STATZ first (L=1 Wait phase -> must NOT forward to STATZ), then DEST connects
+    let mut rx_r_to_z =
+        connect_observed_outbound_peer(&bpa_r, &mod_r, "r_to_z", "dtn://statz/").await;
+
+    let (delivered_tx, mut delivered_rx) = channel(4);
+    bpa_dst
+        .register_service(
+            ServiceId::Dtn("files".into()),
+            Arc::new(MockFileService {
+                sink: Once::new(),
+                delivered_tx,
+            }),
+        )
+        .await
+        .expect("register files on DEST");
+
+    // --- Bundle 1: mixed APRS ("STATA,STATB,STATC") + Spray-and-Wait (L=4) ---
+    let b1_builder = Builder::new(
+        "dtn://src/app".parse().expect("src"),
+        "dtn://dest-node/files".parse().expect("dst"),
+    )
+    .with_payload(b"mixed-aprs-snw-payload".as_slice().into());
+    let b1_builder =
+        apply_routing_extensions(b1_builder, Some(10), Some("STATA,STATB,STATC"), Some(4))
+            .expect("extensions");
+    let (_b1, raw_b1) = b1_builder
+        .build(CreationTimestamp::now())
+        .expect("build b1");
+    dispatch_bundle(&cla_src_in, None, Bytes::from(raw_b1.into_vec())).await;
+
+    // 1. SRC -> STATB (SnW fallback splits L=4 -> tx=2, unmodified APRS path)
+    let b1_at_b = match timeout(Duration::from_secs(5), rx_src_to_b.recv()).await {
+        Ok(Some(b)) => b,
+        Ok(None) => panic!("rx_src_to_b closed"),
+        Err(_) => panic!(
+            "SRC -> STATB timeout; src_log={:?}, src_peers={:?}",
+            mod_src.engine().decision_log(),
+            mod_src.engine().peers_snapshot()
+        ),
+    };
+    let parsed_at_b = parse(b1_at_b.clone()).expect("parse at B");
+    let ext_at_b = extract_routing_extensions(&parsed_at_b.bundle, &parsed_at_b.data);
+    assert_eq!(ext_at_b.spray_permit, Some(2));
+    assert_eq!(
+        ext_at_b.aprs_path_formatted.as_deref(),
+        Some("STATA,STATB,STATC")
+    );
+    dispatch_bundle(&cla_b_in, Some("dtn://src/"), b1_at_b).await;
+
+    // 2. STATB -> STATC (APRS fast-forward & strict precedence, L=2 preserved!)
+    let b1_at_c = timeout(Duration::from_secs(5), rx_b_to_c.recv())
+        .await
+        .expect("STATB -> STATC timeout")
+        .expect("rx_b_to_c closed");
+    assert!(
+        rx_b_to_r.try_recv().is_err(),
+        "STATB must take APRS strict hop STATC and not split to STATR"
+    );
+    let parsed_at_c = parse(b1_at_c.clone()).expect("parse at C");
+    let ext_at_c = extract_routing_extensions(&parsed_at_c.bundle, &parsed_at_c.data);
+    assert_eq!(
+        ext_at_c.spray_permit,
+        Some(2),
+        "APRS hop must preserve L=2 without splitting"
+    );
+    assert_eq!(
+        ext_at_c.aprs_path_formatted.as_deref(),
+        Some("STATA,STATB*,STATC")
+    );
+    dispatch_bundle(&cla_c_in, Some("dtn://statb/"), b1_at_c).await;
+
+    // 3. STATC -> STATR (APRS completed at STATC*, SnW takes over and splits L=2 -> tx=1)
+    let b1_at_r = timeout(Duration::from_secs(5), rx_c_to_r.recv())
+        .await
+        .expect("STATC -> STATR timeout")
+        .expect("rx_c_to_r closed");
+    let parsed_at_r = parse(b1_at_r.clone()).expect("parse at R");
+    let ext_at_r = extract_routing_extensions(&parsed_at_r.bundle, &parsed_at_r.data);
+    assert_eq!(ext_at_r.spray_permit, Some(1));
+    assert_eq!(
+        ext_at_r.aprs_path_formatted.as_deref(),
+        Some("STATA,STATB*,STATC*")
+    );
+    dispatch_bundle(&cla_r_in, Some("dtn://statc/"), b1_at_r).await;
+
+    // 4. STATR is in Wait phase (L=1): must NOT forward to STATZ
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        rx_r_to_z.try_recv().is_err(),
+        "STATR in Wait phase (L=1) must not relay to STATZ"
+    );
+
+    // DEST connects to STATR -> direct delivery!
+    let mut rx_r_to_dst =
+        connect_observed_outbound_peer(&bpa_r, &mod_r, "r_to_dst", "dtn://dest-node/").await;
+    let b1_at_dst = timeout(Duration::from_secs(5), rx_r_to_dst.recv())
+        .await
+        .expect("STATR -> DEST timeout")
+        .expect("rx_r_to_dst closed");
+    dispatch_bundle(&cla_dst_in, Some("dtn://statr/"), b1_at_dst).await;
+
+    let delivered = timeout(Duration::from_secs(5), delivered_rx.recv())
+        .await
+        .expect("DEST delivery timeout")
+        .expect("delivered_rx closed");
+    let parsed_dst = parse(delivered).expect("parse at DEST");
+    let ext_dst = extract_routing_extensions(&parsed_dst.bundle, &parsed_dst.data);
+    assert_eq!(
+        ext_dst.aprs_path_formatted.as_deref(),
+        Some("STATA,STATB*,STATC*")
+    );
+    let treb_dst = ext_dst.treb.expect("TREB at DEST");
+    let visited: Vec<&str> = treb_dst.hops.iter().map(|h| h.node_eid.as_str()).collect();
+    assert_eq!(
+        visited,
+        vec!["dtn://src/", "dtn://statb/", "dtn://statc/", "dtn://statr/"],
+        "TREB must record exact actual path taken"
+    );
+
+    // --- Bundle 2: Wait phase (L=1) with unmodified APRS path at STATB ---
+    // Must STILL forward along explicit APRS strict hop STATC!
+    let b2_builder = Builder::new(
+        "dtn://src/app".parse().expect("src"),
+        "dtn://dest-node/files".parse().expect("dst"),
+    )
+    .with_payload(b"mixed-wait-phase-aprs".as_slice().into());
+    let b2_builder =
+        apply_routing_extensions(b2_builder, Some(10), Some("STATA,STATB,STATC"), Some(1))
+            .expect("extensions b2");
+    let (_b2, raw_b2) = b2_builder
+        .build(CreationTimestamp::now())
+        .expect("build b2");
+    dispatch_bundle(
+        &cla_b_in,
+        Some("dtn://src/"),
+        Bytes::from(raw_b2.into_vec()),
+    )
+    .await;
+
+    let b2_at_c = timeout(Duration::from_secs(5), rx_b_to_c.recv())
+        .await
+        .expect("Wait-phase APRS STATB -> STATC timeout")
+        .expect("rx_b_to_c closed");
+    assert!(
+        rx_b_to_r.try_recv().is_err(),
+        "STATB must forward to STATC, not STATR"
+    );
+    let parsed_b2_c = parse(b2_at_c).expect("parse b2 at C");
+    let ext_b2_c = extract_routing_extensions(&parsed_b2_c.bundle, &parsed_b2_c.data);
+    assert_eq!(ext_b2_c.spray_permit, Some(1));
+    assert_eq!(
+        ext_b2_c.aprs_path_formatted.as_deref(),
+        Some("STATA,STATB*,STATC")
     );
 }

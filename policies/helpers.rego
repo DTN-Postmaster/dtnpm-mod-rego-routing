@@ -128,7 +128,7 @@ is_duplicate(bundle, node) if {
 # Checks Previous Node Block (Type 6) for split-horizon loop avoidance.
 is_from_peer(bundle, peer_eid) if {
 	pib := get_extension_block(bundle.extension_blocks, constants.block_type_previous_node)
-	pib.previous_node_eid == peer_eid
+	is_same_node(pib.previous_node_eid, peer_eid)
 }
 
 # Configurable TREB block type (default 201).
@@ -149,7 +149,7 @@ has_visited_node(bundle, node, eid) if {
 	treb := get_treb_block(bundle, node)
 	hops := object.get(treb.payload, "hops", [])
 	some hop in hops
-	hop.node_eid == eid
+	is_same_node(hop.node_eid, eid)
 }
 
 # Mesh Routing Block (Type 200) helpers.
@@ -254,7 +254,15 @@ is_strict_match(hop, node) if {
 	is_strict_hop(hop)
 	target := object.get(hop, "target_id", "")
 	target != ""
-	target == node.local_eid
+	is_same_node(target, node.local_eid)
+}
+
+is_strict_match(hop, node) if {
+	is_strict_hop(hop)
+	target := object.get(hop, "target_id", "")
+	target != ""
+	some local_id in object.get(node, "node_eids", [])
+	is_same_node(target, local_id)
 }
 
 is_strict_match(hop, node) if {
@@ -262,7 +270,64 @@ is_strict_match(hop, node) if {
 	target := object.get(hop, "target_id", "")
 	target != ""
 	has_nonempty_callsign(node)
-	target == node.callsign
+	lower(target) == lower(node.callsign)
+}
+
+# Normalizes a strict APRS target ("STATC", "dtn://statc/", or "ipn:0.3.0") into an EID string.
+strict_target_to_eid(target) := target if {
+	startswith(target, "dtn://")
+} else := target if {
+	startswith(target, "ipn:")
+} else := sprintf("dtn://%s/", [lower(target)]) if {
+	target != ""
+}
+
+# Returns true when an APRS strict target refers to the same node as `peer_eid`.
+strict_target_matches_peer(target, peer_eid) if {
+	target_eid := strict_target_to_eid(target)
+	is_same_node(target_eid, peer_eid)
+}
+
+# Returns the earliest index >= active_hop_index matching `node` as an uncompleted strict hop.
+# Allows fast-forwarding when an upstream node skipped mutating the APRS trajectory
+# (e.g., [A, B, C] or [WIDE1-1, B, C] arriving at B with active_hop_index == 0 -> returns 1).
+find_matching_strict_hop_index(traj, node) := min(matches) if {
+	matches := {i |
+		some i, elem in traj.path_elements
+		i >= traj.active_hop_index
+		not object.get(elem, "completed", false)
+		is_strict_match(elem, node)
+	}
+	count(matches) > 0
+}
+
+has_matching_strict_hop(traj, node) if {
+	_ := find_matching_strict_hop_index(traj, node)
+}
+
+# Returns the next strict APRS hop target after this node processes `traj`, if one exists.
+# Undefined when the APRS trajectory completes at this node or when the next element is an alias.
+aprs_expected_strict_next_hop(traj, node) := next_hop.target_id if {
+	match_idx := find_matching_strict_hop_index(traj, node)
+	next_idx := match_idx + 1
+	next_idx < count(traj.path_elements)
+	next_hop := traj.path_elements[next_idx]
+	is_strict_hop(next_hop)
+} else := hop.target_id if {
+	not has_matching_strict_hop(traj, node)
+	hop := get_active_hop(traj)
+	is_strict_hop(hop)
+	not is_strict_match(hop, node)
+} else := next_hop.target_id if {
+	not has_matching_strict_hop(traj, node)
+	cur := get_active_hop(traj)
+	is_alias_hop(cur)
+	cur.remaining_count <= 1
+	is_alias_supported(cur.scope_name, node)
+	next_idx := traj.active_hop_index + 1
+	next_idx < count(traj.path_elements)
+	next_hop := traj.path_elements[next_idx]
+	is_strict_hop(next_hop)
 }
 
 is_alias_supported(alias_name, node) if {

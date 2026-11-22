@@ -15,7 +15,10 @@ use crate::blocks::{
     BLOCK_TYPE_MESH_ROUTING, BLOCK_TYPE_SPRAY_PERMIT, MeshRoutingData, PathElement, PolicyMutation,
     StagedBundleDecision, TrebData, TrebHopEntry, encode_spray_permit,
 };
-use crate::engine::{RegoRoutingEngine, resolve_next_hop_eid};
+use crate::engine::{
+    RegoRoutingEngine, extract_spray_quota, extract_treb_visited_nodes, has_aprs_trajectory,
+    resolve_next_hop_eid,
+};
 use crate::policy::RegoDecision;
 
 hardy_bpa::slot!(pub static REGO_BUNDLE_DECISION: StagedBundleDecision);
@@ -80,6 +83,17 @@ impl Classifier for RegoIngressClassifier {
             return Verdict::Drop(reason);
         }
 
+        let aprs_strict_next_hop = decision
+            .aprs_strict_next_hop
+            .as_deref()
+            .and_then(resolve_next_hop_eid)
+            .map(|e| e.to_string());
+        let treb_block_type = self.engine.config().treb_block_type;
+        let has_aprs = has_aprs_trajectory(ctx.bundle(), ctx.reader());
+        let spray_quota = extract_spray_quota(ctx.bundle(), ctx.reader());
+        let treb_visited_nodes =
+            extract_treb_visited_nodes(ctx.bundle(), ctx.reader(), treb_block_type);
+
         let staged = StagedBundleDecision {
             policy_action: decision.action.clone(),
             reason: Some(decision.reason.clone()),
@@ -87,7 +101,10 @@ impl Classifier for RegoIngressClassifier {
             generate_status_report: decision.generate_status_report,
             ingress_mutations: decision.mutations.clone(),
             selected_route_key: decision.route_key.clone(),
-            spray_quota: None,
+            has_aprs_trajectory: has_aprs,
+            aprs_strict_next_hop,
+            treb_visited_nodes,
+            spray_quota,
             spray_mode: None,
         };
 
@@ -171,18 +188,26 @@ impl Rewriter for RegoEgressRewriter {
 
         let treb_block_type = self.engine.config().treb_block_type;
         let mut treb_entries: Vec<TrebHopEntry> = Vec::new();
+        let mut mesh_mutations: Vec<&PolicyMutation> = Vec::new();
         for mutation in &all_mutations {
-            if mutation.operation == "APPEND_TREB_HOP"
-                || mutation.operation == "APPEND_TREB_DEPARTURE"
-            {
-                if let Some(val) = &mutation.value
-                    && let Ok(entry) = serde_json::from_value::<TrebHopEntry>(val.clone())
-                {
-                    treb_entries.push(entry);
+            match mutation.operation.as_str() {
+                "APPEND_TREB_HOP" | "APPEND_TREB_DEPARTURE" => {
+                    if let Some(val) = &mutation.value
+                        && let Ok(entry) = serde_json::from_value::<TrebHopEntry>(val.clone())
+                    {
+                        treb_entries.push(entry);
+                    }
                 }
-            } else {
-                apply_mutation(ctx, mutation);
+                "MUTATE_SPRAY_QUOTA" | "MUTATE_APRS_ALIAS" | "MUTATE_APRS_STRICT" => {
+                    mesh_mutations.push(mutation);
+                }
+                _ => {
+                    apply_mutation(ctx, mutation);
+                }
             }
+        }
+        if !mesh_mutations.is_empty() {
+            apply_mesh_mutations(ctx, &mesh_mutations);
         }
         if !treb_entries.is_empty() {
             apply_treb_entries(ctx, treb_block_type, treb_entries);
@@ -237,7 +262,7 @@ fn find_block_by_type(ctx: &RewriteContext<'_>, target_type: u64) -> Option<(u64
     None
 }
 
-fn apply_mutation(ctx: &mut RewriteContext<'_>, mutation: &PolicyMutation) {
+fn apply_mutation(_ctx: &mut RewriteContext<'_>, mutation: &PolicyMutation) {
     match mutation.operation.as_str() {
         "SET_FIELD" => {
             // Hop Count Block (Type 10) is incremented by Hardy BPA's update_extension_blocks
@@ -247,42 +272,62 @@ fn apply_mutation(ctx: &mut RewriteContext<'_>, mutation: &PolicyMutation) {
                 mutation.block_type, mutation.field
             );
         }
-        "MUTATE_SPRAY_QUOTA" => apply_spray_quota_mutation(ctx, mutation),
-        "MUTATE_APRS_ALIAS" | "MUTATE_APRS_STRICT" => apply_aprs_mutation(ctx, mutation),
         other => {
             debug!("Ignoring unknown Rego mutation operation '{other}'");
         }
     }
 }
 
-fn apply_spray_quota_mutation(ctx: &mut RewriteContext<'_>, mutation: &PolicyMutation) {
-    let Some(tx_quota) = mutation.transmitted_quota else {
-        return;
-    };
-
+/// Applies all Spray-and-Wait and APRS mutations targeting Block 200 (and Block 194)
+/// in a single decode/encode pass so multiple mutations on Block 200 never overwrite each other.
+fn apply_mesh_mutations(ctx: &mut RewriteContext<'_>, mutations: &[&PolicyMutation]) {
     if let Some((bn, bytes)) = find_block_by_type(ctx, BLOCK_TYPE_MESH_ROUTING) {
         match MeshRoutingData::decode_cbor(&bytes) {
             Ok(mut mesh) => {
-                if let Some(rep) = mesh.replication_control.as_mut() {
-                    rep.quota = tx_quota;
-                    if let Some(phase) = mutation.transmitted_phase {
-                        rep.phase = Some(phase);
+                let mut changed = false;
+                for mutation in mutations {
+                    match mutation.operation.as_str() {
+                        "MUTATE_SPRAY_QUOTA" => {
+                            if let Some(tx_quota) = mutation.transmitted_quota
+                                && let Some(rep) = mesh.replication_control.as_mut()
+                            {
+                                rep.quota = tx_quota;
+                                if let Some(phase) = mutation.transmitted_phase {
+                                    rep.phase = Some(phase);
+                                }
+                                changed = true;
+                            }
+                        }
+                        "MUTATE_APRS_ALIAS" | "MUTATE_APRS_STRICT"
+                            if mutate_aprs_in_mesh(&mut mesh, mutation) =>
+                        {
+                            changed = true;
+                        }
+                        _ => {}
                     }
+                }
+                if changed {
                     match mesh.encode_cbor() {
                         Ok(encoded) => {
                             if let Err(err) = ctx.editor().replace(bn, encoded) {
-                                warn!("Failed to rewrite Mesh Block {bn} spray quota: {err}");
+                                warn!("Failed to rewrite Mesh Block {bn}: {err}");
                             }
                         }
-                        Err(err) => warn!("Failed to re-encode Mesh Block {bn}: {err}"),
+                        Err(err) => warn!("Failed to encode mutated Mesh Block {bn}: {err}"),
                     }
                 }
             }
-            Err(err) => warn!("Failed to decode Mesh Block {bn} during spray mutation: {err}"),
+            Err(err) => warn!("Failed to decode Mesh Block {bn} during mesh mutations: {err}"),
         }
     }
 
-    if let Some((bn, _bytes)) = find_block_by_type(ctx, BLOCK_TYPE_SPRAY_PERMIT) {
+    if let Some(tx_quota) = mutations
+        .iter()
+        .rev()
+        .find(|m| m.operation == "MUTATE_SPRAY_QUOTA")
+        .and_then(|m| m.transmitted_quota)
+        && let Some((bn, _bytes)) = find_block_by_type(ctx, BLOCK_TYPE_SPRAY_PERMIT)
+    {
         let encoded = encode_spray_permit(tx_quota);
         if let Err(err) = ctx.editor().replace(bn, encoded) {
             warn!("Failed to rewrite Spray Permit Block {bn}: {err}");
@@ -290,67 +335,65 @@ fn apply_spray_quota_mutation(ctx: &mut RewriteContext<'_>, mutation: &PolicyMut
     }
 }
 
-fn apply_aprs_mutation(ctx: &mut RewriteContext<'_>, mutation: &PolicyMutation) {
-    let Some((bn, bytes)) = find_block_by_type(ctx, BLOCK_TYPE_MESH_ROUTING) else {
-        return;
-    };
-    let Ok(mut mesh) = MeshRoutingData::decode_cbor(&bytes) else {
-        warn!("Failed to decode Mesh Block {bn} for APRS mutation");
-        return;
-    };
+fn mutate_aprs_in_mesh(mesh: &mut MeshRoutingData, mutation: &PolicyMutation) -> bool {
     let Some(traj) = mesh.trajectory_control.as_mut() else {
-        return;
+        return false;
     };
-    let idx = traj.active_hop_index as usize;
-    let Some(elem) = traj.path_elements.get_mut(idx) else {
-        return;
-    };
-
-    let actor_id = mutation
-        .value
-        .as_ref()
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
-
-    let mut advance = false;
-    let mut changed = false;
-    match (mutation.operation.as_str(), elem) {
-        ("MUTATE_APRS_ALIAS", PathElement::Alias(alias)) => {
-            alias.remaining_count = alias.remaining_count.saturating_sub(1);
-            if !actor_id.is_empty() {
-                alias.serviced_by = Some(actor_id);
-            }
-            if alias.remaining_count == 0 {
-                alias.completed = true;
-                advance = true;
-            }
-            changed = true;
+    let active_idx = traj.active_hop_index as usize;
+    let (actor_id, requested_hop_index) = match mutation.value.as_ref() {
+        Some(serde_json::Value::Object(obj)) => {
+            let actor = obj
+                .get("actor_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let hop_idx = obj
+                .get("hop_index")
+                .and_then(|v| v.as_u64())
+                .and_then(|u| usize::try_from(u).ok());
+            (actor, hop_idx)
         }
-        ("MUTATE_APRS_STRICT", PathElement::Strict(strict)) => {
-            strict.completed = true;
-            advance = true;
-            changed = true;
+        Some(serde_json::Value::String(s)) => (s.clone(), None),
+        _ => (String::new(), None),
+    };
+
+    let mut advance_to: Option<u32> = None;
+    let mut changed = false;
+    match mutation.operation.as_str() {
+        "MUTATE_APRS_ALIAS" => {
+            if let Some(PathElement::Alias(alias)) = traj.path_elements.get_mut(active_idx) {
+                alias.remaining_count = alias.remaining_count.saturating_sub(1);
+                if !actor_id.is_empty() {
+                    alias.serviced_by = Some(actor_id);
+                }
+                if alias.remaining_count == 0 {
+                    alias.completed = true;
+                    advance_to = Some(traj.active_hop_index.saturating_add(1));
+                }
+                changed = true;
+            }
+        }
+        "MUTATE_APRS_STRICT" => {
+            let target_idx = requested_hop_index.unwrap_or(active_idx);
+            if target_idx >= active_idx
+                && let Some(PathElement::Strict(strict)) = traj.path_elements.get_mut(target_idx)
+            {
+                strict.completed = true;
+                advance_to = Some(
+                    u32::try_from(target_idx)
+                        .unwrap_or(u32::MAX)
+                        .saturating_add(1),
+                );
+                changed = true;
+            }
         }
         _ => {}
     }
 
-    if !changed {
-        return;
+    if let Some(next_idx) = advance_to {
+        traj.active_hop_index = next_idx;
     }
-
-    if advance {
-        traj.active_hop_index = traj.active_hop_index.saturating_add(1);
-    }
-
-    match mesh.encode_cbor() {
-        Ok(encoded) => {
-            if let Err(err) = ctx.editor().replace(bn, encoded) {
-                warn!("Failed to rewrite Mesh Block {bn} APRS path: {err}");
-            }
-        }
-        Err(err) => warn!("Failed to encode mutated APRS Mesh Block {bn}: {err}"),
-    }
+    changed
 }
 
 fn apply_treb_entries(

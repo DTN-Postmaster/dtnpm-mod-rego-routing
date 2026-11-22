@@ -13,6 +13,8 @@ ignore = [
     "RUSTSEC-2026-0555", # chrono-tz
     # VEX / Not Affected: RUSTSEC-2026-0459 (libsqlite3-sys CVE-2026-119375)
     "RUSTSEC-2026-0459",
+    # VEX / Not Affected: RUSTSEC-2026-0592 (url <=2.5.8 GHSA-hrj5-67jp-wqp9: Url::origin() on nested blob: URLs)
+    "RUSTSEC-2026-0592",
 ]
 
 [licenses]

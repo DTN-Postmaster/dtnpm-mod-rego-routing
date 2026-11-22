@@ -236,6 +236,44 @@ impl BoundedSprayTracker {
     }
 }
 
+struct BoundedDeliveredPeers {
+    order: VecDeque<String>,
+    peers: HashMap<String, HashSet<String>>,
+    cap: usize,
+}
+
+impl BoundedDeliveredPeers {
+    fn new(cap: usize) -> Self {
+        Self {
+            order: VecDeque::new(),
+            peers: HashMap::new(),
+            cap: cap.max(16),
+        }
+    }
+
+    fn insert(&mut self, key: String, peer_eid: String) {
+        if !self.peers.contains_key(&key) {
+            if self.order.len() >= self.cap
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.peers.remove(&oldest);
+            }
+            self.order.push_back(key.clone());
+        }
+        self.peers.entry(key).or_default().insert(peer_eid);
+    }
+
+    fn snapshot(&self, key: &str) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .peers
+            .get(key)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default();
+        out.sort();
+        out
+    }
+}
+
 /// Dynamic RIB update command dispatched from Rego policy evaluation to [`crate::agent::RegoRoutingAgent`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DynamicRouteCommand {
@@ -258,6 +296,7 @@ struct RegoRoutingState {
     blacklist: Vec<BlacklistEntry>,
     seen_cache: BoundedSeenCache,
     spray_tracker: BoundedSprayTracker,
+    delivered_peers: BoundedDeliveredPeers,
     decision_log: VecDeque<DecisionAuditEntry>,
     next_audit_id: u64,
     route_tx: Option<tokio::sync::mpsc::Sender<DynamicRouteCommand>>,
@@ -317,6 +356,7 @@ impl RegoRoutingEngine {
                 blacklist: Vec::new(),
                 seen_cache: BoundedSeenCache::new(seen_cap),
                 spray_tracker: BoundedSprayTracker::new(spray_cap),
+                delivered_peers: BoundedDeliveredPeers::new(seen_cap),
                 decision_log: VecDeque::new(),
                 next_audit_id: 1,
                 route_tx: None,
@@ -436,7 +476,8 @@ impl RegoRoutingEngine {
         connected_peers: &[(NodeId, u32)],
     ) -> Result<Option<RibDecision>, RegoRoutingError> {
         let bundle_id_str = bundle.bpv7.primary.id.to_string();
-        let (suite, config, blacklist_sources, neighbor_peers, spray_quota) = {
+        let canonical_id = canonical_bundle_key(&bundle.bpv7);
+        let (suite, config, blacklist_sources, neighbor_peers, spray_quota, delivered_peers) = {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
             if !guard.suite.has_custom_decide() {
                 return Ok(None);
@@ -444,13 +485,15 @@ impl RegoRoutingEngine {
             let blacklist_sources = guard.enabled_blacklist_sources();
             let neighbor_peers: Vec<NeighborPeer> =
                 guard.peers.values().flatten().cloned().collect();
-            let spray_quota = guard.spray_tracker.get(&bundle_id_str);
+            let spray_quota = guard.spray_tracker.get(&canonical_id);
+            let delivered_peers = guard.delivered_peers.snapshot(&canonical_id);
             (
                 guard.suite.clone(),
                 guard.config.clone(),
                 blacklist_sources,
                 neighbor_peers,
                 spray_quota,
+                delivered_peers,
             )
         };
 
@@ -490,6 +533,18 @@ impl RegoRoutingEngine {
         let route_key = staged_decision
             .as_ref()
             .and_then(|s| s.selected_route_key.clone());
+        let has_aprs_trajectory = staged_decision
+            .as_ref()
+            .is_some_and(|s| s.has_aprs_trajectory);
+        let aprs_strict_next_hop = staged_decision
+            .as_ref()
+            .and_then(|s| s.aprs_strict_next_hop.clone());
+        let treb_visited_nodes = staged_decision
+            .as_ref()
+            .map(|s| s.treb_visited_nodes.clone())
+            .unwrap_or_default();
+        let spray_quota =
+            spray_quota.or_else(|| staged_decision.as_ref().and_then(|s| s.spray_quota));
         let previous_node = bundle
             .metadata
             .extensions
@@ -500,10 +555,15 @@ impl RegoRoutingEngine {
         let input = serde_json::json!({
             "bundle": {
                 "id": bundle_id_str,
+                "canonical_id": canonical_id,
                 "source": bundle.bpv7.primary.id.source.to_string(),
                 "destination": bundle.bpv7.primary.destination.to_string(),
                 "report_to": bundle.bpv7.primary.report_to.to_string(),
                 "route_key": route_key,
+                "has_aprs_trajectory": has_aprs_trajectory,
+                "aprs_strict_next_hop": aprs_strict_next_hop,
+                "treb_visited_nodes": treb_visited_nodes,
+                "delivered_peers": delivered_peers,
                 "payload_len": payload_len,
                 "block_types": block_types,
                 "previous_node": previous_node,
@@ -794,6 +854,11 @@ impl RegoRoutingEngine {
                 if let Some(quota) = extract_spray_quota(bundle, reader) {
                     guard.spray_tracker.set(canonical_id.clone(), quota);
                 }
+                if let Some(prev) = &metadata.extensions.previous_node {
+                    guard
+                        .delivered_peers
+                        .insert(canonical_id.clone(), prev.to_string());
+                }
             }
             if should_audit {
                 push_audit_locked(
@@ -880,6 +945,11 @@ impl RegoRoutingEngine {
 
         {
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            if !matches!(decision.action.as_str(), "DROP" | "SKIP") {
+                guard
+                    .delivered_peers
+                    .insert(canonical_id.clone(), next_hop.to_string());
+            }
             for m in &decision.mutations {
                 if m.operation == "MUTATE_SPRAY_QUOTA"
                     && let Some(local_q) = m.local_quota
@@ -980,7 +1050,7 @@ fn read_block_bytes<'a>(reader: &'a dyn Reader<'a>, block_num: u64) -> Option<Ve
     Some(payload.as_ref().to_vec())
 }
 
-fn extract_spray_quota<'a>(bundle: &Bundle, reader: &'a dyn Reader<'a>) -> Option<u32> {
+pub(crate) fn extract_spray_quota<'a>(bundle: &Bundle, reader: &'a dyn Reader<'a>) -> Option<u32> {
     let mut block_nums: BTreeSet<u64> = bundle.blocks.keys().copied().collect();
     block_nums.remove(&0);
     block_nums.remove(&1);
@@ -1005,6 +1075,49 @@ fn extract_spray_quota<'a>(bundle: &Bundle, reader: &'a dyn Reader<'a>) -> Optio
         }
     }
     None
+}
+
+pub(crate) fn has_aprs_trajectory<'a>(bundle: &Bundle, reader: &'a dyn Reader<'a>) -> bool {
+    let mut block_nums: BTreeSet<u64> = bundle.blocks.keys().copied().collect();
+    block_nums.remove(&0);
+    block_nums.remove(&1);
+
+    for bn in block_nums {
+        let Some(blk) = bundle.blocks.get(&bn) else {
+            continue;
+        };
+        if u64::from(blk.block_type) == BLOCK_TYPE_MESH_ROUTING
+            && let Some(bytes) = read_block_bytes(reader, bn)
+            && let Ok(mesh) = MeshRoutingData::decode_cbor(&bytes)
+            && mesh.trajectory_control.is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn extract_treb_visited_nodes<'a>(
+    bundle: &Bundle,
+    reader: &'a dyn Reader<'a>,
+    treb_block_type: u64,
+) -> Vec<String> {
+    let mut block_nums: BTreeSet<u64> = bundle.blocks.keys().copied().collect();
+    block_nums.remove(&0);
+    block_nums.remove(&1);
+
+    for bn in block_nums {
+        let Some(blk) = bundle.blocks.get(&bn) else {
+            continue;
+        };
+        if u64::from(blk.block_type) == treb_block_type
+            && let Some(bytes) = read_block_bytes(reader, bn)
+            && let Ok(treb) = TrebData::decode_cbor(&bytes)
+        {
+            return treb.hops.into_iter().map(|h| h.node_eid).collect();
+        }
+    }
+    Vec::new()
 }
 
 /// Converts a live Hardy [`Bundle`], its readable extension blocks, and [`BundleMetadata`]

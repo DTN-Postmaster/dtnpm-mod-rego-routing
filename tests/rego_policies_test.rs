@@ -886,3 +886,356 @@ fn aprs_and_spray_and_wait_combined_example_compiles_and_evaluates() {
             .any(|r| r.next_hop.as_deref() == Some("dtn://blocked/"))
     );
 }
+
+#[test]
+fn aprs_fast_forward_when_upstream_hop_unmodified_at_b() {
+    let suite = PolicySuite::compile(PolicySources::default()).expect("compile");
+    let mut node_b = base_node();
+    node_b["local_eid"] = serde_json::json!("dtn://statb/");
+    node_b["node_eids"] = serde_json::json!(["dtn://statb/"]);
+    node_b["callsign"] = serde_json::json!("STATB");
+    node_b["record_treb"] = serde_json::json!(true);
+
+    // 1. Strict path [STATA, STATB, STATC] arriving at STATB with active_hop_index=0
+    //    must fast-forward to STATB (hop_index=1) and route to STATC.
+    let strict_ff_input = serde_json::json!({
+        "bundle": base_bundle("dtn://src/app", "dtn://statd/files", vec![
+            serde_json::json!({
+                "block_type": 200,
+                "payload": {
+                    "trajectory_control": {
+                        "active_hop_index": 0,
+                        "path_elements": [
+                            { "target_type": 1, "target_id": "STATA", "completed": false },
+                            { "target_type": 1, "target_id": "STATB", "completed": false },
+                            { "target_type": 1, "target_id": "STATC", "completed": false }
+                        ]
+                    }
+                }
+            })
+        ]),
+        "node": node_b,
+        "current_dtn_time_ms": 5000,
+    });
+    let dec = suite.evaluate_ingress(&strict_ff_input).expect("eval");
+    assert_eq!(dec.action, "ACCEPT");
+    assert_eq!(dec.route_key.as_deref(), Some("STATC"));
+    assert_eq!(dec.aprs_strict_next_hop.as_deref(), Some("STATC"));
+    let strict_mut = dec
+        .mutations
+        .iter()
+        .find(|m| m.operation == "MUTATE_APRS_STRICT")
+        .expect("MUTATE_APRS_STRICT expected");
+    assert_eq!(
+        strict_mut.value,
+        Some(serde_json::json!({ "actor_id": "STATB", "hop_index": 1 }))
+    );
+    assert!(
+        dec.mutations
+            .iter()
+            .any(|m| m.operation == "APPEND_TREB_HOP")
+    );
+
+    // Egress from STATB: STATC -> FORWARD_UNICAST, unrelated STATX -> SKIP
+    let egress_to_c = serde_json::json!({
+        "bundle": strict_ff_input["bundle"],
+        "node": node_b,
+        "current_dtn_time_ms": 5000,
+        "contact": { "peer_eid": "dtn://statc/", "cla_type": "tcpcl", "is_broadcast": false }
+    });
+    assert_eq!(
+        suite.evaluate_egress(&egress_to_c).expect("eval c").action,
+        "FORWARD_UNICAST"
+    );
+
+    let egress_to_x = serde_json::json!({
+        "bundle": strict_ff_input["bundle"],
+        "node": node_b,
+        "current_dtn_time_ms": 5000,
+        "contact": { "peer_eid": "dtn://statx/", "cla_type": "tcpcl", "is_broadcast": false }
+    });
+    assert_eq!(
+        suite.evaluate_egress(&egress_to_x).expect("eval x").action,
+        "SKIP"
+    );
+
+    // 2. Alias + strict path [WIDE1-1, STATB, STATC] arriving at STATB with active_hop_index=0
+    //    must fast-forward to STATB (strict hop_index=1) rather than consuming WIDE1-1.
+    let alias_ff_input = serde_json::json!({
+        "bundle": base_bundle("dtn://src/app", "dtn://statd/files", vec![
+            serde_json::json!({
+                "block_type": 200,
+                "payload": {
+                    "trajectory_control": {
+                        "active_hop_index": 0,
+                        "path_elements": [
+                            { "target_type": 2, "scope_name": "WIDE1", "max_count": 1, "remaining_count": 1, "completed": false },
+                            { "target_type": 1, "target_id": "STATB", "completed": false },
+                            { "target_type": 1, "target_id": "STATC", "completed": false }
+                        ]
+                    }
+                }
+            })
+        ]),
+        "node": node_b,
+        "current_dtn_time_ms": 5000,
+    });
+    let alias_dec = suite
+        .evaluate_ingress(&alias_ff_input)
+        .expect("eval alias ff");
+    assert_eq!(alias_dec.action, "ACCEPT");
+    assert_eq!(alias_dec.route_key.as_deref(), Some("STATC"));
+    assert!(
+        alias_dec
+            .mutations
+            .iter()
+            .any(|m| m.operation == "MUTATE_APRS_STRICT"
+                && m.value == Some(serde_json::json!({ "actor_id": "STATB", "hop_index": 1 }))),
+        "must fast-forward to STATB strict hop instead of mutating WIDE1"
+    );
+    assert!(
+        !alias_dec
+            .mutations
+            .iter()
+            .any(|m| m.operation == "MUTATE_APRS_ALIAS")
+    );
+
+    // 3. Final strict hop [STATA, STATB] at STATB -> consumes STATB (hop_index=1),
+    //    route_key becomes destination, aprs_strict_next_hop is None.
+    let final_ff_input = serde_json::json!({
+        "bundle": base_bundle("dtn://src/app", "dtn://statc/files", vec![
+            serde_json::json!({
+                "block_type": 200,
+                "payload": {
+                    "trajectory_control": {
+                        "active_hop_index": 0,
+                        "path_elements": [
+                            { "target_type": 1, "target_id": "STATA", "completed": false },
+                            { "target_type": 1, "target_id": "STATB", "completed": false }
+                        ]
+                    }
+                }
+            })
+        ]),
+        "node": node_b,
+        "current_dtn_time_ms": 5000,
+    });
+    let final_dec = suite
+        .evaluate_ingress(&final_ff_input)
+        .expect("eval final ff");
+    assert_eq!(final_dec.action, "ACCEPT");
+    assert_eq!(final_dec.route_key.as_deref(), Some("dtn://statc/files"));
+    assert_eq!(final_dec.aprs_strict_next_hop, None);
+}
+
+#[test]
+fn mixed_aprs_and_spray_and_wait_egress_precedence_and_fallback() {
+    let suite = PolicySuite::compile(PolicySources::default()).expect("compile");
+    let mut node_b = base_node();
+    node_b["local_eid"] = serde_json::json!("dtn://statb/");
+    node_b["node_eids"] = serde_json::json!(["dtn://statb/"]);
+    node_b["callsign"] = serde_json::json!("STATB");
+
+    let mk_mixed = |quota: u32, active_idx: u32, completed_b: bool, completed_c: bool| {
+        base_bundle(
+            "dtn://src/app",
+            "dtn://dest-node/files",
+            vec![serde_json::json!({
+                "block_type": 200,
+                "payload": {
+                    "replication_control": { "quota": quota, "mode": 2, "phase": if quota > 1 { 1 } else { 2 } },
+                    "trajectory_control": {
+                        "active_hop_index": active_idx,
+                        "path_elements": [
+                            { "target_type": 1, "target_id": "STATA", "completed": false },
+                            { "target_type": 1, "target_id": "STATB", "completed": completed_b },
+                            { "target_type": 1, "target_id": "STATC", "completed": completed_c }
+                        ]
+                    }
+                }
+            })],
+        )
+    };
+
+    // 1. Active strict APRS hop STATC with L=4 -> FORWARD_UNICAST without splitting L
+    let active_l4 = mk_mixed(4, 0, false, false);
+    let eg_c_l4 = suite
+        .evaluate_egress(&serde_json::json!({
+            "bundle": active_l4,
+            "node": node_b,
+            "current_dtn_time_ms": 5000,
+            "contact": { "peer_eid": "dtn://statc/", "cla_type": "tcpcl", "is_broadcast": false }
+        }))
+        .expect("eval c l4");
+    assert_eq!(eg_c_l4.action, "FORWARD_UNICAST");
+    assert!(
+        !eg_c_l4
+            .mutations
+            .iter()
+            .any(|m| m.operation == "MUTATE_SPRAY_QUOTA"),
+        "APRS strict hop must preserve full Spray quota"
+    );
+
+    // 2. Active strict APRS hop STATC even in WAIT phase (L=1) -> STILL FORWARD_UNICAST
+    let active_l1 = mk_mixed(1, 0, false, false);
+    let eg_c_l1 = suite
+        .evaluate_egress(&serde_json::json!({
+            "bundle": active_l1,
+            "node": node_b,
+            "current_dtn_time_ms": 5000,
+            "contact": { "peer_eid": "dtn://statc/", "cla_type": "tcpcl", "is_broadcast": false }
+        }))
+        .expect("eval c l1");
+    assert_eq!(
+        eg_c_l1.action, "FORWARD_UNICAST",
+        "Wait phase (L<=1) must not block explicit APRS strict hop"
+    );
+
+    // 3. Fallback relay STATR when L=4 -> FORWARD_REPLICATE (tx=2, keep=2)
+    let eg_r_l4 = suite
+        .evaluate_egress(&serde_json::json!({
+            "bundle": active_l4,
+            "node": node_b,
+            "current_dtn_time_ms": 5000,
+            "contact": { "peer_eid": "dtn://statr/", "cla_type": "tcpcl", "is_broadcast": false }
+        }))
+        .expect("eval r l4");
+    assert_eq!(eg_r_l4.action, "FORWARD_REPLICATE");
+    assert_eq!(eg_r_l4.mutations[0].transmitted_quota, Some(2));
+    assert_eq!(eg_r_l4.mutations[0].local_quota, Some(2));
+
+    // 4. Fallback relay STATR when L=1 -> SKIP
+    let eg_r_l1 = suite
+        .evaluate_egress(&serde_json::json!({
+            "bundle": active_l1,
+            "node": node_b,
+            "current_dtn_time_ms": 5000,
+            "contact": { "peer_eid": "dtn://statr/", "cla_type": "tcpcl", "is_broadcast": false }
+        }))
+        .expect("eval r l1");
+    assert_eq!(eg_r_l1.action, "SKIP");
+
+    // 5. Completed APRS path (active_hop_index=3) + L=4 toward STATR -> FORWARD_REPLICATE (tx=2, keep=2)
+    let done_l4 = mk_mixed(4, 3, true, true);
+    let eg_done_r = suite
+        .evaluate_egress(&serde_json::json!({
+            "bundle": done_l4,
+            "node": node_b,
+            "current_dtn_time_ms": 5000,
+            "contact": { "peer_eid": "dtn://statr/", "cla_type": "tcpcl", "is_broadcast": false }
+        }))
+        .expect("eval done r");
+    assert_eq!(eg_done_r.action, "FORWARD_REPLICATE");
+    assert_eq!(eg_done_r.mutations[0].transmitted_quota, Some(2));
+    assert_eq!(eg_done_r.mutations[0].local_quota, Some(2));
+}
+
+#[test]
+fn aprs_spray_and_wait_combined_decide_precedence_and_fallback() {
+    let base = PolicySources::from_dir_or_default(None).expect("embedded sources");
+    let combined_rego = include_str!("../policies/aprs-spray-and-wait-routing.rego");
+    let suite = PolicySuite::compile(
+        base.with_all_overrides(None, None, Some(combined_rego))
+            .expect("override"),
+    )
+    .expect("compile combined");
+    assert!(suite.has_custom_decide());
+
+    let node = serde_json::json!({
+        "local_eid": "dtn://statb/",
+        "node_eids": ["dtn://statb/"],
+        "callsign": "STATB",
+        "blacklist_sources": [],
+    });
+
+    // 1. Destination connected -> direct FORWARD (retain=false)
+    let dec_dest = suite
+        .evaluate_rib_decide(&serde_json::json!({
+            "bundle": {
+                "destination": "dtn://dest-node/files",
+                "aprs_strict_next_hop": "dtn://statc/",
+                "spray_quota": 4,
+                "treb_visited_nodes": [],
+                "delivered_peers": [],
+            },
+            "peers": [
+                { "peer_eid": "dtn://dest-node/" },
+                { "peer_eid": "dtn://statc/" },
+                { "peer_eid": "dtn://statr/" }
+            ],
+            "node": node,
+        }))
+        .expect("eval dest")
+        .expect("Some(decide)");
+    assert_eq!(dec_dest.action, "FORWARD");
+    assert_eq!(dec_dest.next_hop.as_deref(), Some("dtn://dest-node/"));
+    assert_eq!(dec_dest.retain, Some(false));
+
+    // 2. APRS strict hop connected alongside SnW relay (even at L=1) -> APRS wins (retain=false)
+    let dec_aprs = suite
+        .evaluate_rib_decide(&serde_json::json!({
+            "bundle": {
+                "destination": "dtn://dest-node/files",
+                "aprs_strict_next_hop": "dtn://statc/",
+                "spray_quota": 1,
+                "treb_visited_nodes": [],
+                "delivered_peers": [],
+            },
+            "peers": [
+                { "peer_eid": "dtn://statc/" },
+                { "peer_eid": "dtn://statr/" }
+            ],
+            "node": node,
+        }))
+        .expect("eval aprs")
+        .expect("Some(decide)");
+    assert_eq!(dec_aprs.action, "FORWARD");
+    assert_eq!(dec_aprs.next_hop.as_deref(), Some("dtn://statc/"));
+    assert_eq!(dec_aprs.retain, Some(false));
+
+    // 3. APRS strict hop offline, 2 SnW relays connected, L=4 -> deterministic FORWARD (retain=true)
+    //    skipping peers already in delivered_peers / treb_visited_nodes / previous_node
+    let dec_snw = suite
+        .evaluate_rib_decide(&serde_json::json!({
+            "bundle": {
+                "destination": "dtn://dest-node/files",
+                "aprs_strict_next_hop": "dtn://statc/",
+                "spray_quota": 4,
+                "previous_node": "dtn://stata/",
+                "treb_visited_nodes": ["dtn://statr1/"],
+                "delivered_peers": ["dtn://statr2/"],
+            },
+            "peers": [
+                { "peer_eid": "dtn://stata/" },
+                { "peer_eid": "dtn://statr1/" },
+                { "peer_eid": "dtn://statr2/" },
+                { "peer_eid": "dtn://statr3/" },
+                { "peer_eid": "dtn://statr4/" }
+            ],
+            "node": node,
+        }))
+        .expect("eval snw")
+        .expect("Some(decide)");
+    assert_eq!(dec_snw.action, "FORWARD");
+    assert_eq!(dec_snw.next_hop.as_deref(), Some("dtn://statr3/"));
+    assert_eq!(dec_snw.retain, Some(true));
+
+    // 4. APRS strict hop offline, L=1 (Wait phase) -> WAIT
+    let dec_wait = suite
+        .evaluate_rib_decide(&serde_json::json!({
+            "bundle": {
+                "destination": "dtn://dest-node/files",
+                "aprs_strict_next_hop": "dtn://statc/",
+                "spray_quota": 1,
+                "treb_visited_nodes": [],
+                "delivered_peers": [],
+            },
+            "peers": [
+                { "peer_eid": "dtn://statr/" }
+            ],
+            "node": node,
+        }))
+        .expect("eval wait")
+        .expect("Some(decide)");
+    assert_eq!(dec_wait.action, "WAIT");
+}

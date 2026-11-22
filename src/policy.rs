@@ -147,6 +147,8 @@ pub struct RegoDecision {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aprs_strict_next_hop: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_action: Option<String>,
     #[serde(default)]
     pub mutations: Vec<PolicyMutation>,
@@ -160,6 +162,7 @@ impl Default for RegoDecision {
             reason: "Default fail-closed decision".to_string(),
             generate_status_report: false,
             route_key: None,
+            aprs_strict_next_hop: None,
             route_action: None,
             mutations: Vec::new(),
         }
