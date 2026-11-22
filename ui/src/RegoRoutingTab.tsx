@@ -122,7 +122,7 @@ export function RegoRoutingTab() {
       }
       setNewPattern('');
       setNewReason('');
-      setStatusMsg('EID ajouté à la liste noire Rego.');
+      setStatusMsg('EID added to Rego blacklist.');
       await loadAll();
     } catch (err) {
       setError(String(err));
@@ -192,8 +192,8 @@ export function RegoRoutingTab() {
       }
       setStatusMsg(
         resetToDefault
-          ? 'Politique Rego réinitialisée sur le profil embarqué par défaut.'
-          : 'Politique Rego compilée et activée à chaud.',
+          ? 'Rego policy reset to embedded default profile.'
+          : 'Rego policy compiled and hot-reloaded.',
       );
       await loadAll();
     } catch (err) {
@@ -225,16 +225,16 @@ export function RegoRoutingTab() {
       <header class="border-b pb-4 dark:border-slate-700 flex flex-wrap justify-between items-center gap-3">
         <div>
           <h1 class="text-2xl font-bold text-slate-900 dark:text-white">
-            Routage & Filtrage OPA / Rego
+            OPA / Rego Routing & Filtering
           </h1>
           <p class="text-sm text-slate-500">
-            Blacklist d&apos;EIDs, Hop Count RFC 9171, Spray-and-Wait et Trajectoire APRS / TREB
+            EID blacklist, RFC 9171 Hop Count, Spray-and-Wait, and APRS / TREB Trajectory
           </p>
         </div>
         {policyStatus && (
           <div class="flex items-center gap-2 text-xs">
             <span class="px-2.5 py-1 rounded-full bg-indigo-100 text-indigo-800 dark:bg-indigo-900/50 dark:text-indigo-200 font-semibold">
-              Profil: {policyStatus.config.active_profile}
+              Profile: {policyStatus.config.active_profile}
             </span>
             <span class="px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
               TREB Block: {policyStatus.config.treb_block_type}
@@ -258,18 +258,18 @@ export function RegoRoutingTab() {
       {/* Blacklist CRUD */}
       <section class="bg-slate-50 dark:bg-slate-800/40 p-4 rounded-xl border border-slate-200 dark:border-slate-700 space-y-4">
         <h2 class="text-lg font-semibold text-slate-800 dark:text-slate-100">
-          Liste noire des EIDs sources (Ingress Filter)
+          Source EID Blacklist (Ingress Filter)
         </h2>
 
         <form onSubmit={handleAddBlacklist} class="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
           <div>
             <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-              Motif d&apos;EID (exact ou wildcard *)
+              EID Pattern (exact or wildcard *)
             </label>
             <input
               type="text"
               required
-              placeholder="dtn://spam/* ou ipn:99.*"
+              placeholder="dtn://spam/* or ipn:99.*"
               value={newPattern}
               onInput={(e) => setNewPattern((e.target as HTMLInputElement).value)}
               class="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900"
@@ -277,11 +277,11 @@ export function RegoRoutingTab() {
           </div>
           <div>
             <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-              Raison / commentaire
+              Reason / comment
             </label>
             <input
               type="text"
-              placeholder="Anti-spam / boucle"
+              placeholder="Anti-spam / loop"
               value={newReason}
               onInput={(e) => setNewReason((e.target as HTMLInputElement).value)}
               class="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900"
@@ -292,7 +292,7 @@ export function RegoRoutingTab() {
             disabled={busy}
             class="px-4 py-2 text-sm font-semibold rounded-lg bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50"
           >
-            Bloquer cet EID
+            Block EID
           </button>
         </form>
 
@@ -300,9 +300,9 @@ export function RegoRoutingTab() {
           <table class="min-w-full text-sm text-left">
             <thead class="text-xs uppercase text-slate-500 border-b dark:border-slate-700">
               <tr>
-                <th class="py-2 pr-4">Motif EID</th>
-                <th class="py-2 pr-4">Raison</th>
-                <th class="py-2 pr-4">État</th>
+                <th class="py-2 pr-4">EID Pattern</th>
+                <th class="py-2 pr-4">Reason</th>
+                <th class="py-2 pr-4">Status</th>
                 <th class="py-2 text-right">Actions</th>
               </tr>
             </thead>
@@ -310,7 +310,7 @@ export function RegoRoutingTab() {
               {blacklist.length === 0 ? (
                 <tr>
                   <td colSpan={4} class="py-4 text-slate-500 italic">
-                    Aucun EID blacklisté.
+                    No blacklisted EIDs.
                   </td>
                 </tr>
               ) : (
@@ -329,7 +329,7 @@ export function RegoRoutingTab() {
                             : 'bg-slate-200 text-slate-600 dark:bg-slate-700 dark:text-slate-300'
                         }`}
                       >
-                        {entry.enabled ? 'Actif' : 'Inactif'}
+                        {entry.enabled ? 'Active' : 'Inactive'}
                       </button>
                     </td>
                     <td class="py-2 text-right">
@@ -339,7 +339,7 @@ export function RegoRoutingTab() {
                         disabled={busy}
                         class="text-xs text-rose-600 hover:underline"
                       >
-                        Supprimer
+                        Delete
                       </button>
                     </td>
                   </tr>
@@ -354,7 +354,7 @@ export function RegoRoutingTab() {
       <section class="bg-slate-50 dark:bg-slate-800/40 p-4 rounded-xl border border-slate-200 dark:border-slate-700 space-y-4">
         <div class="flex flex-wrap justify-between items-center gap-2">
           <h2 class="text-lg font-semibold text-slate-800 dark:text-slate-100">
-            Politiques OPA / Rego actives
+            Active OPA / Rego Policies
           </h2>
           <div class="flex gap-2">
             <button
@@ -363,7 +363,7 @@ export function RegoRoutingTab() {
               onClick={() => handleSavePolicy(true)}
               class="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-600 hover:bg-slate-100 dark:hover:bg-slate-700"
             >
-              Réinitialiser (défaut)
+              Reset (default)
             </button>
             <button
               type="button"
@@ -371,7 +371,7 @@ export function RegoRoutingTab() {
               onClick={() => handleSavePolicy(false)}
               class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50"
             >
-              Compiler et appliquer
+              Compile & Apply
             </button>
           </div>
         </div>
@@ -379,7 +379,7 @@ export function RegoRoutingTab() {
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
             <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-              Limite de sauts par défaut (Type 10)
+              Default Hop Limit (Type 10)
             </label>
             <input
               type="number"
@@ -392,7 +392,7 @@ export function RegoRoutingTab() {
           </div>
           <div>
             <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-              Code bloc TREB (chemin passé, 192–255)
+              TREB Block Type (path history, 192–255)
             </label>
             <input
               type="number"
@@ -446,7 +446,7 @@ export function RegoRoutingTab() {
       <section class="bg-slate-50 dark:bg-slate-800/40 p-4 rounded-xl border border-slate-200 dark:border-slate-700 space-y-3">
         <div class="flex justify-between items-center">
           <h2 class="text-lg font-semibold text-slate-800 dark:text-slate-100">
-            Journal des décisions Rego ({decisions.length})
+            Rego Decision Audit Log ({decisions.length})
           </h2>
           <div class="flex gap-2">
             <button
@@ -455,7 +455,7 @@ export function RegoRoutingTab() {
               onClick={loadAll}
               class="px-3 py-1 text-xs rounded-lg border border-slate-300 dark:border-slate-600 disabled:opacity-50"
             >
-              Rafraîchir
+              Refresh
             </button>
             <button
               type="button"
@@ -463,7 +463,7 @@ export function RegoRoutingTab() {
               onClick={handleClearDecisions}
               class="px-3 py-1 text-xs rounded-lg border border-slate-300 dark:border-slate-600 text-rose-600 disabled:opacity-50"
             >
-              Effacer
+              Clear
             </button>
           </div>
         </div>
@@ -476,14 +476,14 @@ export function RegoRoutingTab() {
                 <th class="py-2 pr-3">Action</th>
                 <th class="py-2 pr-3">Source → Dest</th>
                 <th class="py-2 pr-3">Route Key / Peer</th>
-                <th class="py-2">Raison</th>
+                <th class="py-2">Reason</th>
               </tr>
             </thead>
             <tbody class="divide-y dark:divide-slate-700">
               {decisions.length === 0 ? (
                 <tr>
                   <td colSpan={5} class="py-4 text-slate-500 italic">
-                    Aucune évaluation Rego enregistrée pour le moment.
+                    No Rego evaluations recorded yet.
                   </td>
                 </tr>
               ) : (
