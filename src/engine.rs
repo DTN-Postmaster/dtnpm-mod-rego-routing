@@ -24,6 +24,7 @@ use crate::blocks::{
 };
 use crate::error::RegoRoutingError;
 use crate::policy::{DesiredRoute, PolicySources, PolicySuite, RegoDecision, RibDecision};
+use crate::working_state::{WorkingStateStore, compute_bundle_expiry_ms, now_unix_ms};
 
 /// Maximum accepted EID pattern length (anti-DoS / SQLite hygiene).
 pub const MAX_EID_PATTERN_LEN: usize = 256;
@@ -297,6 +298,7 @@ struct RegoRoutingState {
     seen_cache: BoundedSeenCache,
     spray_tracker: BoundedSprayTracker,
     delivered_peers: BoundedDeliveredPeers,
+    delivered_local: BoundedSeenCache,
     decision_log: VecDeque<DecisionAuditEntry>,
     next_audit_id: u64,
     route_tx: Option<tokio::sync::mpsc::Sender<DynamicRouteCommand>>,
@@ -328,6 +330,7 @@ impl RegoRoutingState {
 #[derive(Clone)]
 pub struct RegoRoutingEngine {
     state: Arc<RwLock<RegoRoutingState>>,
+    working_store: Arc<RwLock<Option<WorkingStateStore>>>,
 }
 
 impl std::fmt::Debug for RegoRoutingEngine {
@@ -357,6 +360,7 @@ impl RegoRoutingEngine {
                 seen_cache: BoundedSeenCache::new(seen_cap),
                 spray_tracker: BoundedSprayTracker::new(spray_cap),
                 delivered_peers: BoundedDeliveredPeers::new(seen_cap),
+                delivered_local: BoundedSeenCache::new(spray_cap),
                 decision_log: VecDeque::new(),
                 next_audit_id: 1,
                 route_tx: None,
@@ -365,7 +369,57 @@ impl RegoRoutingEngine {
                 rib_policy_notify: Arc::new(tokio::sync::Notify::new()),
                 policy_version: Arc::new(AtomicU64::new(0)),
             })),
+            working_store: Arc::new(RwLock::new(None)),
         })
+    }
+
+    /// Attaches a persistent [`WorkingStateStore`] and hydrates in-memory caches
+    /// from SQLite before Hardy BPA recovery starts.
+    pub fn attach_working_store(&self, store: WorkingStateStore) -> anyhow::Result<()> {
+        let (max_seen, max_spray) = {
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            (guard.config.max_seen_cache, guard.config.max_spray_tracker)
+        };
+
+        let now_ms = now_unix_ms();
+        let snapshot = store.load_snapshot(now_ms, max_seen, max_spray)?;
+
+        {
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            guard.seen_cache = BoundedSeenCache::new(max_seen);
+            for key in snapshot.seen {
+                guard.seen_cache.insert(key);
+            }
+
+            guard.spray_tracker = BoundedSprayTracker::new(max_spray);
+            for (key, quota) in snapshot.spray_quotas {
+                guard.spray_tracker.set(key, quota);
+            }
+
+            guard.delivered_peers = BoundedDeliveredPeers::new(max_seen);
+            for (key, peer) in snapshot.delivered_peers {
+                guard.delivered_peers.insert(key, peer);
+            }
+
+            guard.delivered_local = BoundedSeenCache::new(max_spray);
+            for key in snapshot.delivered_local {
+                guard.delivered_local.insert(key);
+            }
+        }
+
+        let mut store_guard = self
+            .working_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *store_guard = Some(store);
+        Ok(())
+    }
+
+    fn current_working_store(&self) -> Option<WorkingStateStore> {
+        self.working_store
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Returns the [`tokio::sync::Notify`] handle signaled whenever neighbor peers,
@@ -847,17 +901,24 @@ impl RegoRoutingEngine {
         let decision = suite.evaluate_ingress(&input)?;
 
         let should_audit = commit_state || decision.action == "DROP";
-        if commit_state || should_audit {
+        let mut persist_seen = false;
+        let mut persist_quota: Option<u32> = None;
+        let mut persist_prev_peer: Option<String> = None;
+        let (max_seen, max_spray) = if commit_state || should_audit {
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
             if commit_state && (decision.action == "ACCEPT" || decision.action == "DELIVER_LOCAL") {
                 guard.seen_cache.insert(canonical_id.clone());
+                persist_seen = true;
                 if let Some(quota) = extract_spray_quota(bundle, reader) {
                     guard.spray_tracker.set(canonical_id.clone(), quota);
+                    persist_quota = Some(quota);
                 }
                 if let Some(prev) = &metadata.extensions.previous_node {
+                    let prev_str = prev.to_string();
                     guard
                         .delivered_peers
-                        .insert(canonical_id.clone(), prev.to_string());
+                        .insert(canonical_id.clone(), prev_str.clone());
+                    persist_prev_peer = Some(prev_str);
                 }
             }
             if should_audit {
@@ -873,6 +934,38 @@ impl RegoRoutingEngine {
                     decision.route_key.clone(),
                 );
             }
+            (guard.config.max_seen_cache, guard.config.max_spray_tracker)
+        } else {
+            (0, 0)
+        };
+
+        if (persist_seen || persist_quota.is_some() || persist_prev_peer.is_some())
+            && let Some(store) = self.current_working_store()
+        {
+            let now_ms = now_unix_ms();
+            let expires_at_ms = compute_bundle_expiry_ms(bundle, Some(metadata), now_ms);
+            if persist_seen
+                && let Err(err) = store.record_seen(&canonical_id, expires_at_ms, now_ms, max_seen)
+            {
+                warn!(bundle_id = %canonical_id, "Failed to persist seen bundle state: {err}");
+            }
+            if let Some(quota) = persist_quota
+                && let Err(err) =
+                    store.upsert_spray_quota(&canonical_id, quota, expires_at_ms, now_ms, max_spray)
+            {
+                warn!(bundle_id = %canonical_id, "Failed to persist initial Spray quota: {err}");
+            }
+            if let Some(prev_peer) = persist_prev_peer
+                && let Err(err) = store.record_delivered_peer(
+                    &canonical_id,
+                    &prev_peer,
+                    expires_at_ms,
+                    now_ms,
+                    max_spray,
+                )
+            {
+                warn!(bundle_id = %canonical_id, "Failed to persist previous-node peer delivery: {err}");
+            }
         }
 
         Ok(decision)
@@ -885,11 +978,34 @@ impl RegoRoutingEngine {
         guard.spray_tracker.get(&key)
     }
 
+    /// Returns `true` if `bundle` has already been delivered to `peer_eid`.
+    pub fn is_peer_delivered(&self, bundle: &Bundle, peer_eid: &str) -> bool {
+        let key = canonical_bundle_key(bundle);
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .delivered_peers
+            .peers
+            .get(&key)
+            .is_some_and(|set| set.contains(peer_eid))
+    }
+
     /// Seeds or updates the local Spray-and-Wait quota tracker for `bundle`.
     pub fn set_tracked_spray_quota(&self, bundle: &Bundle, quota: u32) {
         let key = canonical_bundle_key(bundle);
-        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-        guard.spray_tracker.set(key, quota);
+        let max_spray = {
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            guard.spray_tracker.set(key.clone(), quota);
+            guard.config.max_spray_tracker
+        };
+        if let Some(store) = self.current_working_store() {
+            let now_ms = now_unix_ms();
+            let expires_at_ms = compute_bundle_expiry_ms(bundle, None, now_ms);
+            if let Err(err) =
+                store.upsert_spray_quota(&key, quota, expires_at_ms, now_ms, max_spray)
+            {
+                warn!(bundle_id = %key, "Failed to persist Spray quota update: {err}");
+            }
+        }
     }
 
     /// Evaluates the Egress Rego policy before transmission toward `next_hop`.
@@ -943,18 +1059,23 @@ impl RegoRoutingEngine {
 
         let decision = suite.evaluate_egress(&input)?;
 
-        {
+        let mut persist_peer: Option<String> = None;
+        let mut persist_quota: Option<u32> = None;
+        let max_spray = {
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
             if !matches!(decision.action.as_str(), "DROP" | "SKIP") {
+                let peer_str = next_hop.to_string();
                 guard
                     .delivered_peers
-                    .insert(canonical_id.clone(), next_hop.to_string());
+                    .insert(canonical_id.clone(), peer_str.clone());
+                persist_peer = Some(peer_str);
             }
             for m in &decision.mutations {
                 if m.operation == "MUTATE_SPRAY_QUOTA"
                     && let Some(local_q) = m.local_quota
                 {
                     guard.spray_tracker.set(canonical_id.clone(), local_q);
+                    persist_quota = Some(local_q);
                 }
             }
             push_audit_locked(
@@ -968,6 +1089,36 @@ impl RegoRoutingEngine {
                 &decision.reason,
                 None,
             );
+            guard.config.max_spray_tracker
+        };
+
+        if (persist_peer.is_some() || persist_quota.is_some())
+            && let Some(store) = self.current_working_store()
+        {
+            let now_ms = now_unix_ms();
+            let expires_at_ms = compute_bundle_expiry_ms(bundle, Some(metadata), now_ms);
+            if let Some(peer_str) = persist_peer
+                && let Err(err) = store.record_delivered_peer(
+                    &canonical_id,
+                    &peer_str,
+                    expires_at_ms,
+                    now_ms,
+                    max_spray,
+                )
+            {
+                warn!(bundle_id = %canonical_id, "Failed to persist egress delivered peer: {err}");
+            }
+            if let Some(local_q) = persist_quota
+                && let Err(err) = store.upsert_spray_quota(
+                    &canonical_id,
+                    local_q,
+                    expires_at_ms,
+                    now_ms,
+                    max_spray,
+                )
+            {
+                warn!(bundle_id = %canonical_id, "Failed to persist egress Spray quota: {err}");
+            }
         }
 
         Ok(decision)

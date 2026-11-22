@@ -1,0 +1,395 @@
+//! Integration tests verifying persistent per-bundle working state across
+//! Hardy BPA restarts (`spray_tracker`, `delivered_peers`, `seen_cache`, `delivered_local`).
+
+use core::num::NonZeroU64;
+use std::borrow::Cow;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use dtnpm_core::internal_storage::InternalStorage;
+use dtnpm_core::mesh_blocks::{apply_routing_extensions, extract_routing_extensions};
+use dtnpm_mod_rego_routing::{
+    INITIAL_SCHEMA_SQL, RegoRib, RegoRoutingConfig, RegoRoutingModule, WORKING_STATE_SCHEMA_SQL,
+    WorkingStateStore, build_filter_pack,
+};
+use hardy_async::async_trait;
+use hardy_async::sync::spin::Once;
+use hardy_bpa::Bytes;
+use hardy_bpa::bpa::Bpa;
+use hardy_bpa::cla::{
+    Acceptance, Cla, ClaAddress, ClaInit, ForwardBundleResult, Result as ClaResult, Sink as ClaSink,
+};
+use hardy_bpa::stream::{Receiver, Segment, buffer_stream};
+use hardy_bpv7::builder::Builder;
+use hardy_bpv7::creation_timestamp::CreationTimestamp;
+use hardy_bpv7::eid::{Eid, NodeId};
+use hardy_bpv7::parse::parse;
+use hardy_localdisk_storage::LocalDiskStorage;
+use hardy_sqlite_storage::SqliteStorage;
+use rusqlite::Connection;
+use tokio::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender, channel};
+use tokio::time::timeout;
+
+struct MockCla {
+    sink: Once<Box<dyn ClaSink>>,
+    forwarded_tx: MpscSender<(String, Bytes)>,
+}
+
+impl MockCla {
+    fn new() -> (Arc<Self>, MpscReceiver<(String, Bytes)>) {
+        let (tx, rx) = channel(32);
+        (
+            Arc::new(Self {
+                sink: Once::new(),
+                forwarded_tx: tx,
+            }),
+            rx,
+        )
+    }
+
+    async fn connect_peer(&self, node_id: NodeId) {
+        let sink = self.sink.get().expect("CLA not registered");
+        sink.add_peer(
+            ClaAddress::Private(Bytes::from(node_id.to_string())),
+            &[node_id],
+        )
+        .await
+        .expect("add_peer failed");
+    }
+}
+
+#[async_trait]
+impl Cla for MockCla {
+    async fn on_register(
+        &self,
+        sink: Box<dyn ClaSink>,
+        _node_ids: &[NodeId],
+        _max_bundle_size: Option<NonZeroU64>,
+    ) {
+        self.sink.call_once(|| sink);
+    }
+
+    async fn on_unregister(&self) {}
+
+    async fn forward(
+        &self,
+        _lane: Option<u32>,
+        cla_addr: &ClaAddress,
+        _bundle_id: &hardy_bpv7::bundle::Id,
+        total_len: u64,
+        stream: &mut dyn Receiver<Segment>,
+    ) -> ClaResult<ForwardBundleResult> {
+        let data = buffer_stream(stream, total_len).await?;
+        let addr_str = match cla_addr {
+            ClaAddress::Private(b) => String::from_utf8_lossy(b).into_owned(),
+            other => format!("{other:?}"),
+        };
+        let _ = self.forwarded_tx.send((addr_str, data)).await;
+        Ok(ForwardBundleResult::Sent)
+    }
+}
+
+fn extract_tx_spray_quota(raw: &Bytes) -> Option<u32> {
+    let parsed = parse(raw.clone()).ok()?;
+    let summary = extract_routing_extensions(&parsed.bundle, raw);
+    summary
+        .mesh_routing
+        .and_then(|m| m.replication_control)
+        .map(|r| r.quota)
+        .or(summary.spray_permit)
+}
+
+#[test]
+fn working_state_store_roundtrip_ttl_prune_and_caps() {
+    let conn = Connection::open_in_memory().expect("open in-memory sqlite");
+    conn.execute_batch(INITIAL_SCHEMA_SQL)
+        .expect("initial schema");
+    conn.execute_batch(WORKING_STATE_SCHEMA_SQL)
+        .expect("working state schema");
+    let conn = Arc::new(Mutex::new(conn));
+    let store = WorkingStateStore::new(conn.clone());
+
+    let now_ms = 1_700_000_000_000_i64;
+    let short_exp = now_ms + 5_000;
+    let long_exp = now_ms + 60_000;
+
+    store
+        .record_seen("dtn://src/1@100#1", short_exp, now_ms, 100)
+        .expect("record seen 1");
+    store
+        .record_seen("dtn://src/2@200#2", long_exp, now_ms + 1, 100)
+        .expect("record seen 2");
+    store
+        .upsert_spray_quota("dtn://src/1@100#1", 3, short_exp, now_ms, 100)
+        .expect("upsert quota 1");
+    store
+        .upsert_spray_quota("dtn://src/2@200#2", 7, long_exp, now_ms + 1, 100)
+        .expect("upsert quota 2");
+    store
+        .record_delivered_peer("dtn://src/1@100#1", "dtn://relay1/", short_exp, now_ms, 100)
+        .expect("record peer 1");
+    store
+        .record_delivered_peer(
+            "dtn://src/2@200#2",
+            "dtn://relay2/",
+            long_exp,
+            now_ms + 1,
+            100,
+        )
+        .expect("record peer 2");
+    store
+        .mark_delivered_local("dtn://src/2@200#2", long_exp, now_ms + 2, 100)
+        .expect("mark delivered local");
+
+    let snap = store
+        .load_snapshot(now_ms, 100, 100)
+        .expect("load snapshot");
+    assert_eq!(snap.seen.len(), 2);
+    assert_eq!(snap.spray_quotas.len(), 2);
+    assert_eq!(snap.delivered_peers.len(), 2);
+    assert_eq!(snap.delivered_local, vec!["dtn://src/2@200#2".to_string()]);
+
+    // Prune expired rows past short_exp
+    let pruned = store.prune_expired(short_exp + 1).expect("prune expired");
+    assert!(pruned >= 3);
+    let snap_after_prune = store
+        .load_snapshot(short_exp + 1, 100, 100)
+        .expect("load after prune");
+    assert_eq!(snap_after_prune.seen, vec!["dtn://src/2@200#2".to_string()]);
+    assert_eq!(
+        snap_after_prune.spray_quotas,
+        vec![("dtn://src/2@200#2".to_string(), 7)]
+    );
+    assert_eq!(
+        snap_after_prune.delivered_peers,
+        vec![("dtn://src/2@200#2".to_string(), "dtn://relay2/".to_string())]
+    );
+    assert_eq!(
+        snap_after_prune.delivered_local,
+        vec!["dtn://src/2@200#2".to_string()]
+    );
+
+    // Verify hard row-count bounding (minimum cap enforced at 16)
+    for i in 0..25_i64 {
+        let key = format!("dtn://flood/{i}@{}#{i}", now_ms + i);
+        store
+            .record_seen(&key, long_exp, now_ms + 100 + i, 16)
+            .expect("record bounded seen");
+        store
+            .upsert_spray_quota(
+                &key,
+                u32::try_from(i).unwrap_or(1),
+                long_exp,
+                now_ms + 100 + i,
+                16,
+            )
+            .expect("upsert bounded state");
+    }
+
+    let snap_capped = store
+        .load_snapshot(now_ms + 200, 16, 16)
+        .expect("load capped");
+    assert_eq!(snap_capped.seen.len(), 16);
+    assert_eq!(snap_capped.spray_quotas.len(), 16);
+    assert!(!snap_capped.seen.contains(&"dtn://src/2@200#2".to_string()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spray_and_wait_quota_delivered_peers_and_seen_cache_survive_bpa_restart() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let db_dir = temp.path().join("meta");
+    let payload_dir = temp.path().join("payloads");
+    let app_dir = temp.path().join("app");
+    std::fs::create_dir_all(&db_dir).expect("mkdir meta");
+    std::fs::create_dir_all(&payload_dir).expect("mkdir payloads");
+    std::fs::create_dir_all(&app_dir).expect("mkdir app");
+
+    let routing_rego = include_str!("../policies/aprs-spray-and-wait-routing.rego").to_string();
+    let local_node: NodeId = "dtn://relay-a/".parse().expect("local node");
+    let relay1: NodeId = "dtn://relay1/".parse().expect("relay1");
+    let relay2: NodeId = "dtn://relay2/".parse().expect("relay2");
+    let relay3: NodeId = "dtn://relay3/".parse().expect("relay3");
+    let dest_node: NodeId = "dtn://dest-node/".parse().expect("dest node");
+
+    let src_node: NodeId = "dtn://src/".parse().expect("src node");
+    let src_eid: Eid = "dtn://src/app".parse().expect("src eid");
+    let dst_eid: Eid = "dtn://dest-node/files".parse().expect("dst eid");
+
+    let mut builder = Builder::new(src_eid, dst_eid)
+        .with_lifetime(Duration::from_secs(3600))
+        .with_payload(Cow::Borrowed(b"spray-restart-payload"));
+    builder =
+        apply_routing_extensions(builder, None, None, Some(4)).expect("apply routing extensions");
+    let (bundle_obj, raw_vec) = builder
+        .build(CreationTimestamp::now())
+        .expect("build snw bundle");
+    let raw_bytes = Bytes::from(raw_vec);
+
+    // --- Run 1: ingest L=4, spray to relay1 (tx=2, remaining L=2), then shut down ---
+    {
+        let internal_storage = InternalStorage::new_disk(&app_dir).expect("app storage 1");
+        let meta_store = Arc::new(SqliteStorage::new(
+            Some(db_dir.clone()),
+            Some("bundles.db".to_string()),
+            true,
+        ));
+        let bundle_store = Arc::new(LocalDiskStorage::new(
+            Some(payload_dir.clone()),
+            Some(false),
+            true,
+        ));
+        let cfg = RegoRoutingConfig {
+            local_eid: "dtn://relay-a/".to_string(),
+            node_eids: vec!["dtn://relay-a/".to_string()],
+            custom_routing_rego: Some(routing_rego.clone()),
+            ..Default::default()
+        };
+        let module = Arc::new(RegoRoutingModule::with_config(cfg).expect("module 1"));
+        module
+            .attach_storage(internal_storage.connection())
+            .expect("attach storage 1");
+
+        let (cla, mut forwarded_rx) = MockCla::new();
+        let engine = module.engine().clone();
+        let bpa = Arc::new(
+            Bpa::builder()
+                .node_ids([local_node.clone()].as_slice().try_into().unwrap())
+                .metadata_storage(meta_store)
+                .bundle_storage(bundle_store)
+                .poll_channel_depth(NonZeroU64::new(16).unwrap().try_into().unwrap())
+                .add_filters(build_filter_pack(module.engine().clone()))
+                .cla("mock", cla.clone(), None, ClaInit::default())
+                .routing_agent("rego_routing".to_string(), module.routing_agent().clone())
+                .rib(move |default_rib| Arc::new(RegoRib::new(default_rib, engine)))
+                .build()
+                .await
+                .expect("build bpa 1"),
+        );
+
+        bpa.start(true).await;
+
+        let mut inbound = raw_bytes.clone();
+        let sink = cla.sink.get().expect("cla sink 1");
+        assert_eq!(
+            sink.dispatch(Some(&src_node), None, &mut inbound)
+                .await
+                .expect("dispatch 1"),
+            Acceptance::Accepted
+        );
+        assert_eq!(module.engine().tracked_spray_quota(&bundle_obj), Some(4));
+
+        cla.connect_peer(relay1.clone()).await;
+        let (peer_addr, fwd_bytes) = timeout(Duration::from_secs(3), forwarded_rx.recv())
+            .await
+            .expect("relay1 forward timeout")
+            .expect("relay1 channel");
+        assert_eq!(peer_addr, "dtn://relay1/");
+        assert_eq!(extract_tx_spray_quota(&fwd_bytes), Some(2));
+        assert_eq!(module.engine().tracked_spray_quota(&bundle_obj), Some(2));
+
+        bpa.shutdown().await;
+    }
+
+    // --- Run 2: fresh BPA & RegoRoutingModule on same disk storage ---
+    {
+        let internal_storage = InternalStorage::new_disk(&app_dir).expect("app storage 2");
+        let meta_store = Arc::new(SqliteStorage::new(
+            Some(db_dir.clone()),
+            Some("bundles.db".to_string()),
+            true,
+        ));
+        let bundle_store = Arc::new(LocalDiskStorage::new(
+            Some(payload_dir.clone()),
+            Some(false),
+            true,
+        ));
+        let cfg = RegoRoutingConfig {
+            local_eid: "dtn://relay-a/".to_string(),
+            node_eids: vec!["dtn://relay-a/".to_string()],
+            custom_routing_rego: Some(routing_rego),
+            ..Default::default()
+        };
+        let module = Arc::new(RegoRoutingModule::with_config(cfg).expect("module 2"));
+        module
+            .attach_storage(internal_storage.connection())
+            .expect("attach storage 2");
+
+        // Hydrated from SQLite BEFORE bpa.start(true)
+        assert_eq!(module.engine().tracked_spray_quota(&bundle_obj), Some(2));
+
+        let (cla, mut forwarded_rx) = MockCla::new();
+        let engine = module.engine().clone();
+        let bpa = Arc::new(
+            Bpa::builder()
+                .node_ids([local_node].as_slice().try_into().unwrap())
+                .metadata_storage(meta_store)
+                .bundle_storage(bundle_store)
+                .poll_channel_depth(NonZeroU64::new(16).unwrap().try_into().unwrap())
+                .add_filters(build_filter_pack(module.engine().clone()))
+                .cla("mock", cla.clone(), None, ClaInit::default())
+                .routing_agent("rego_routing".to_string(), module.routing_agent().clone())
+                .rib(move |default_rib| Arc::new(RegoRib::new(default_rib, engine)))
+                .build()
+                .await
+                .expect("build bpa 2"),
+        );
+
+        bpa.start(true).await;
+
+        // Reconnect relay1 -> must NOT get a duplicate copy!
+        cla.connect_peer(relay1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            forwarded_rx.try_recv().is_err(),
+            "relay1 must not receive duplicate copy after restart"
+        );
+        assert_eq!(module.engine().tracked_spray_quota(&bundle_obj), Some(2));
+
+        // Connect relay2 -> receives tx=1 (floor(2/2)), local drops to Wait phase (L=1)
+        cla.connect_peer(relay2).await;
+        let (peer_addr, fwd_bytes) = timeout(Duration::from_secs(3), forwarded_rx.recv())
+            .await
+            .expect("relay2 forward timeout")
+            .expect("relay2 channel");
+        assert_eq!(peer_addr, "dtn://relay2/");
+        assert_eq!(extract_tx_spray_quota(&fwd_bytes), Some(1));
+        assert_eq!(module.engine().tracked_spray_quota(&bundle_obj), Some(1));
+
+        // Connect relay3 -> Wait phase L=1, must NOT spray to another relay
+        cla.connect_peer(relay3).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            forwarded_rx.try_recv().is_err(),
+            "relay3 must not receive copy when local quota L == 1"
+        );
+
+        // Re-inject exact same bundle at ingress -> seen_cache survived restart, must drop!
+        let mut dup_inbound = raw_bytes.clone();
+        let sink = cla.sink.get().expect("cla sink 2");
+        assert_eq!(
+            sink.dispatch(Some(&src_node), None, &mut dup_inbound)
+                .await
+                .expect("dispatch dup"),
+            Acceptance::Accepted
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            module
+                .engine()
+                .decision_log()
+                .iter()
+                .any(|entry| entry.phase == "ingress" && entry.action == "DROP"),
+            "duplicate bundle must be dropped by ingress policy after restart"
+        );
+
+        // Connect destination -> direct delivery succeeds!
+        cla.connect_peer(dest_node).await;
+        let (dest_addr, _) = timeout(Duration::from_secs(3), forwarded_rx.recv())
+            .await
+            .expect("dest direct delivery timeout")
+            .expect("dest channel");
+        assert_eq!(dest_addr, "dtn://dest-node/");
+
+        bpa.shutdown().await;
+    }
+}

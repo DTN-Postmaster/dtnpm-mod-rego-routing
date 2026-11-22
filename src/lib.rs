@@ -1,7 +1,7 @@
 //! OPA/Rego declarative routing and filtering extension module for DTN Postmaster
 //! and Hardy BPA (`regorus`-powered).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::routing::{get, patch, post};
@@ -18,6 +18,7 @@ pub mod filter;
 pub mod policy;
 pub mod rib;
 pub mod routes;
+pub mod working_state;
 
 pub use agent::RegoRoutingAgent;
 pub use engine::{
@@ -31,6 +32,7 @@ pub use filter::{
 };
 pub use policy::{DesiredRoute, PolicySources, PolicySuite, RegoDecision, RibDecision};
 pub use rib::RegoRib;
+pub use working_state::{WORKING_STATE_SCHEMA_SQL, WorkingStateSnapshot, WorkingStateStore};
 
 use crate::routes::RegoRouteState;
 
@@ -78,62 +80,36 @@ impl RegoRoutingModule {
         &self.routing_agent
     }
 
+    /// Attaches SQLite storage to the module, runs migrations idempotently,
+    /// hydrates admin rules and per-bundle working state, and enables
+    /// write-through persistence. Must be called before `bpa.start(true)`.
+    pub fn attach_storage(&self, conn: Arc<Mutex<Connection>>) -> anyhow::Result<()> {
+        let (entries, policy_row) = {
+            let guard = conn
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Database lock poisoned during attach_storage"))?;
+            guard.execute_batch(INITIAL_SCHEMA_SQL)?;
+            WorkingStateStore::migrate(&guard)?;
+            read_admin_storage(&guard)?
+        };
+        self.apply_admin_storage(entries, policy_row)?;
+        self.engine
+            .attach_working_store(WorkingStateStore::new(conn))?;
+        Ok(())
+    }
+
     /// Hydrates live blacklist entries and custom Rego policy overrides from SQLite.
     pub fn load_from_storage(&self, conn: &Connection) -> anyhow::Result<()> {
-        let mut stmt = conn.prepare(
-            "SELECT id, eid_pattern, reason, enabled, created_at, created_by
-             FROM rego_blacklist ORDER BY created_at DESC, eid_pattern ASC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            let enabled_i: i64 = row.get(3)?;
-            Ok(BlacklistEntry {
-                id: row.get(0)?,
-                eid_pattern: row.get(1)?,
-                reason: row.get(2)?,
-                enabled: enabled_i != 0,
-                created_at: row.get(4)?,
-                created_by: row.get(5)?,
-            })
-        })?;
+        let (entries, policy_row) = read_admin_storage(conn)?;
+        self.apply_admin_storage(entries, policy_row)
+    }
 
-        let mut entries = Vec::new();
-        for r in rows {
-            entries.push(r?);
-        }
+    fn apply_admin_storage(
+        &self,
+        entries: Vec<BlacklistEntry>,
+        policy_row: Option<PolicyRow>,
+    ) -> anyhow::Result<()> {
         self.engine.replace_blacklist(entries);
-
-        // Ensure legacy databases without custom_routing_rego are upgraded gracefully.
-        let _ = conn.execute(
-            "ALTER TABLE rego_policy_config ADD COLUMN custom_routing_rego TEXT",
-            [],
-        );
-
-        type PolicyRow = (
-            String,
-            i64,
-            i64,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        );
-        let policy_row: Option<PolicyRow> = rusqlite::OptionalExtension::optional(
-            conn.query_row(
-                "SELECT active_profile, hop_limit, treb_block_type, custom_ingress_rego, custom_egress_rego, custom_routing_rego
-                 FROM rego_policy_config WHERE id = 1",
-                [],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                    ))
-                },
-            ),
-        )?;
-
         if let Some((profile, hop_limit, treb_block_type, custom_in, custom_eg, custom_rt)) =
             policy_row
         {
@@ -142,9 +118,68 @@ impl RegoRoutingModule {
             self.engine
                 .update_policy_with_routing(profile, hl, tb, custom_in, custom_eg, custom_rt)?;
         }
-
         Ok(())
     }
+}
+
+type PolicyRow = (
+    String,
+    i64,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn read_admin_storage(
+    conn: &Connection,
+) -> anyhow::Result<(Vec<BlacklistEntry>, Option<PolicyRow>)> {
+    let mut stmt = conn.prepare(
+        "SELECT id, eid_pattern, reason, enabled, created_at, created_by
+         FROM rego_blacklist ORDER BY created_at DESC, eid_pattern ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        let enabled_i: i64 = row.get(3)?;
+        Ok(BlacklistEntry {
+            id: row.get(0)?,
+            eid_pattern: row.get(1)?,
+            reason: row.get(2)?,
+            enabled: enabled_i != 0,
+            created_at: row.get(4)?,
+            created_by: row.get(5)?,
+        })
+    })?;
+
+    let mut entries = Vec::new();
+    for r in rows {
+        entries.push(r?);
+    }
+
+    // Ensure legacy databases without custom_routing_rego are upgraded gracefully.
+    let _ = conn.execute(
+        "ALTER TABLE rego_policy_config ADD COLUMN custom_routing_rego TEXT",
+        [],
+    );
+
+    let policy_row: Option<PolicyRow> = rusqlite::OptionalExtension::optional(
+        conn.query_row(
+            "SELECT active_profile, hop_limit, treb_block_type, custom_ingress_rego, custom_egress_rego, custom_routing_rego
+             FROM rego_policy_config WHERE id = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        ),
+    )?;
+
+    Ok((entries, policy_row))
 }
 
 #[async_trait]
@@ -167,6 +202,7 @@ impl WebModule for RegoRoutingModule {
 
     fn migrate(&self, conn: &Connection) -> anyhow::Result<()> {
         conn.execute_batch(INITIAL_SCHEMA_SQL)?;
+        WorkingStateStore::migrate(conn)?;
         self.load_from_storage(conn)?;
         Ok(())
     }
@@ -180,11 +216,7 @@ impl WebModule for RegoRoutingModule {
         }
         self.engine.set_node_eids(eids);
 
-        let conn_lock = ctx.internal_storage.connection();
-        let conn = conn_lock
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Database lock poisoned during register_bpa"))?;
-        self.load_from_storage(&conn)?;
+        self.attach_storage(ctx.internal_storage.connection())?;
         Ok(())
     }
 
