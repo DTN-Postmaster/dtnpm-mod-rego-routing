@@ -730,3 +730,184 @@ fn decision_audit_log_survives_restart_bounded_and_clearable() {
         assert!(module3.engine().decision_log().is_empty());
     }
 }
+
+#[test]
+fn attach_working_store_is_idempotent_when_called_twice() {
+    use hardy_bpv7::reader::PlainReader;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let app_dir = temp.path().join("app");
+    std::fs::create_dir_all(&app_dir).expect("mkdir app");
+    let storage = InternalStorage::new_disk(&app_dir).expect("app storage");
+
+    let cfg = RegoRoutingConfig {
+        local_eid: "dtn://idempotent/".to_string(),
+        node_eids: vec!["dtn://idempotent/".to_string()],
+        ..Default::default()
+    };
+    let module = RegoRoutingModule::with_config(cfg).expect("module");
+    module
+        .attach_storage(storage.connection())
+        .expect("first attach_storage");
+
+    let (bundle, raw) = Builder::new(
+        "dtn://src/app".parse().expect("src"),
+        "dtn://dst/app".parse().expect("dst"),
+    )
+    .with_payload(Cow::Borrowed(b"idempotent"))
+    .build(CreationTimestamp::now())
+    .expect("build");
+    let reader = PlainReader {
+        blocks: &bundle.blocks,
+        source_data: &raw,
+    };
+    let meta = hardy_bpa::bundle::BundleMetadata::originated();
+    module
+        .engine()
+        .evaluate_ingress_bundle(&bundle, &reader, &meta, true)
+        .expect("eval ingress");
+    module.engine().set_tracked_spray_quota(&bundle, 5);
+
+    let first_id = module.engine().decision_log()[0].id;
+
+    // Simulate WebModule::register_bpa calling attach_storage a second time
+    module
+        .attach_storage(storage.connection())
+        .expect("second attach_storage");
+
+    assert_eq!(module.engine().tracked_spray_quota(&bundle), Some(5));
+    assert_eq!(module.engine().decision_log().len(), 1);
+    assert_eq!(module.engine().decision_log()[0].id, first_id);
+
+    // Next audit ID remains strictly monotonic
+    let (bundle2, raw2) = Builder::new(
+        "dtn://src2/app".parse().expect("src2"),
+        "dtn://dst/app".parse().expect("dst2"),
+    )
+    .with_payload(Cow::Borrowed(b"idempotent-2"))
+    .build(CreationTimestamp::now())
+    .expect("build2");
+    let reader2 = PlainReader {
+        blocks: &bundle2.blocks,
+        source_data: &raw2,
+    };
+    module
+        .engine()
+        .evaluate_ingress_bundle(&bundle2, &reader2, &meta, true)
+        .expect("eval ingress 2");
+    assert!(module.engine().decision_log()[0].id > first_id);
+}
+
+#[test]
+fn working_state_store_batched_ingress_egress_persists_and_caps() {
+    let conn = Connection::open_in_memory().expect("open in-memory sqlite");
+    conn.execute_batch(INITIAL_SCHEMA_SQL)
+        .expect("initial schema");
+    WorkingStateStore::migrate(&conn).expect("migrate working state");
+    let store = WorkingStateStore::new(Arc::new(Mutex::new(conn)));
+
+    let now_ms = 1_700_000_000_000_i64;
+    let exp = now_ms + 60_000;
+    let in_audit = dtnpm_mod_rego_routing::DecisionAuditEntry {
+        id: 1,
+        timestamp: 1_700_000_000,
+        phase: "ingress".to_string(),
+        bundle_id: "dtn://src/1@100#1".to_string(),
+        source: "dtn://src/1".to_string(),
+        destination: "dtn://dst/1".to_string(),
+        peer_eid: None,
+        action: "ACCEPT".to_string(),
+        reason: "ok".to_string(),
+        route_key: None,
+    };
+
+    store
+        .persist_ingress_batch(
+            "dtn://src/1@100#1",
+            true,
+            Some(6),
+            Some("dtn://prev/"),
+            Some(&in_audit),
+            exp,
+            now_ms,
+            100,
+            100,
+            100,
+        )
+        .expect("persist_ingress_batch");
+
+    let eg_audit = dtnpm_mod_rego_routing::DecisionAuditEntry {
+        id: 2,
+        phase: "egress".to_string(),
+        peer_eid: Some("dtn://relay1/".to_string()),
+        action: "FORWARD_REPLICATE".to_string(),
+        ..in_audit
+    };
+    store
+        .persist_egress_batch(
+            "dtn://src/1@100#1",
+            Some("dtn://relay1/"),
+            Some(3),
+            &eg_audit,
+            exp,
+            now_ms + 1,
+            100,
+            100,
+        )
+        .expect("persist_egress_batch");
+
+    let snap = store.load_snapshot(now_ms, 100, 100).expect("snapshot");
+    assert_eq!(snap.seen, vec!["dtn://src/1@100#1".to_string()]);
+    assert_eq!(
+        snap.spray_quotas,
+        vec![("dtn://src/1@100#1".to_string(), 3)]
+    );
+    assert_eq!(
+        snap.delivered_peers,
+        vec![
+            ("dtn://src/1@100#1".to_string(), "dtn://prev/".to_string()),
+            ("dtn://src/1@100#1".to_string(), "dtn://relay1/".to_string()),
+        ]
+    );
+    let log = store.load_decision_log(100).expect("load log");
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0].id, 2);
+
+    // Burst > CAP_ENFORCE_INTERVAL (64) writes must trigger periodic cap enforcement
+    for i in 3..=80_u64 {
+        let key = format!("dtn://burst/{i}@{}#{i}", now_ms + i as i64);
+        let entry = dtnpm_mod_rego_routing::DecisionAuditEntry {
+            id: i,
+            timestamp: 1_700_000_000 + i as i64,
+            phase: "ingress".to_string(),
+            bundle_id: key.clone(),
+            source: "dtn://burst/".to_string(),
+            destination: "dtn://dst/".to_string(),
+            peer_eid: None,
+            action: "ACCEPT".to_string(),
+            reason: "burst".to_string(),
+            route_key: None,
+        };
+        store
+            .persist_ingress_batch(
+                &key,
+                true,
+                Some(2),
+                None,
+                Some(&entry),
+                exp,
+                now_ms + i as i64,
+                16,
+                16,
+                16,
+            )
+            .expect("burst persist_ingress_batch");
+    }
+    store.enforce_caps(16, 16).expect("enforce_caps");
+    let capped_snap = store
+        .load_snapshot(now_ms + 100, 16, 16)
+        .expect("capped snap");
+    assert_eq!(capped_snap.seen.len(), 16);
+    assert_eq!(capped_snap.spray_quotas.len(), 16);
+    assert_eq!(store.load_decision_log(16).expect("capped log").len(), 16);
+}

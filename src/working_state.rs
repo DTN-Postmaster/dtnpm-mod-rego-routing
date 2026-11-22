@@ -5,12 +5,16 @@
 //! [`crate::RegoRoutingEngine`] can later migrate onto upstream Hardy BPA
 //! per-bundle working-state APIs without modifying Rego policies.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hardy_bpa::bundle::BundleMetadata;
 use hardy_bpv7::bundle::Bundle;
 use rusqlite::{Connection, params};
 use time::OffsetDateTime;
+
+/// Number of write operations between periodic SQLite cap-enforcement sweeps.
+const CAP_ENFORCE_INTERVAL: u64 = 64;
 
 /// SQLite migration for per-bundle working state tables.
 pub const WORKING_STATE_SCHEMA_SQL: &str =
@@ -74,6 +78,7 @@ pub struct WorkingStateSnapshot {
 #[derive(Clone)]
 pub struct WorkingStateStore {
     conn: Arc<Mutex<Connection>>,
+    write_ops: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for WorkingStateStore {
@@ -86,7 +91,18 @@ impl WorkingStateStore {
     /// Wraps a shared SQLite [`Connection`].
     #[must_use]
     pub fn new(conn: Arc<Mutex<Connection>>) -> Self {
-        Self { conn }
+        Self {
+            conn,
+            write_ops: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn should_enforce_caps_periodic(&self) -> bool {
+        let count = self
+            .write_ops
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        count.is_multiple_of(CAP_ENFORCE_INTERVAL)
     }
 
     /// Runs working-state and decision-audit SQLite table migrations idempotently.
@@ -172,19 +188,15 @@ impl WorkingStateStore {
         now_ms: i64,
         max_seen: usize,
     ) -> anyhow::Result<()> {
+        let enforce = self.should_enforce_caps_periodic();
         let conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("Database lock poisoned during record_seen"))?;
-        conn.execute(
-            "INSERT INTO rego_seen_bundles (canonical_id, expires_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(canonical_id) DO UPDATE SET
-                 expires_at_ms = MAX(expires_at_ms, excluded.expires_at_ms),
-                 updated_at_ms = excluded.updated_at_ms",
-            params![canonical_id, expires_at_ms, now_ms],
-        )?;
-        enforce_seen_cap_locked(&conn, max_seen)?;
+        insert_seen_locked(&conn, canonical_id, expires_at_ms, now_ms)?;
+        if enforce {
+            enforce_seen_cap_locked(&conn, max_seen)?;
+        }
         Ok(())
     }
 
@@ -197,20 +209,15 @@ impl WorkingStateStore {
         now_ms: i64,
         max_state: usize,
     ) -> anyhow::Result<()> {
+        let enforce = self.should_enforce_caps_periodic();
         let conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("Database lock poisoned during upsert_spray_quota"))?;
-        conn.execute(
-            "INSERT INTO rego_bundle_state (canonical_id, spray_quota, delivered_local, expires_at_ms, updated_at_ms)
-             VALUES (?1, ?2, 0, ?3, ?4)
-             ON CONFLICT(canonical_id) DO UPDATE SET
-                 spray_quota = excluded.spray_quota,
-                 expires_at_ms = MAX(expires_at_ms, excluded.expires_at_ms),
-                 updated_at_ms = excluded.updated_at_ms",
-            params![canonical_id, i64::from(quota), expires_at_ms, now_ms],
-        )?;
-        enforce_state_cap_locked(&conn, max_state)?;
+        upsert_spray_quota_locked(&conn, canonical_id, quota, expires_at_ms, now_ms)?;
+        if enforce {
+            enforce_state_cap_locked(&conn, max_state)?;
+        }
         Ok(())
     }
 
@@ -223,27 +230,15 @@ impl WorkingStateStore {
         now_ms: i64,
         max_state: usize,
     ) -> anyhow::Result<()> {
+        let enforce = self.should_enforce_caps_periodic();
         let conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("Database lock poisoned during record_delivered_peer"))?;
-        conn.execute(
-            "INSERT INTO rego_bundle_state (canonical_id, spray_quota, delivered_local, expires_at_ms, updated_at_ms)
-             VALUES (?1, NULL, 0, ?2, ?3)
-             ON CONFLICT(canonical_id) DO UPDATE SET
-                 expires_at_ms = MAX(expires_at_ms, excluded.expires_at_ms),
-                 updated_at_ms = excluded.updated_at_ms",
-            params![canonical_id, expires_at_ms, now_ms],
-        )?;
-        conn.execute(
-            "INSERT INTO rego_bundle_delivered_peers (canonical_id, peer_eid, expires_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(canonical_id, peer_eid) DO UPDATE SET
-                 expires_at_ms = MAX(expires_at_ms, excluded.expires_at_ms),
-                 updated_at_ms = excluded.updated_at_ms",
-            params![canonical_id, peer_eid, expires_at_ms, now_ms],
-        )?;
-        enforce_state_cap_locked(&conn, max_state)?;
+        record_delivered_peer_locked(&conn, canonical_id, peer_eid, expires_at_ms, now_ms)?;
+        if enforce {
+            enforce_state_cap_locked(&conn, max_state)?;
+        }
         Ok(())
     }
 
@@ -255,6 +250,7 @@ impl WorkingStateStore {
         now_ms: i64,
         max_state: usize,
     ) -> anyhow::Result<()> {
+        let enforce = self.should_enforce_caps_periodic();
         let conn = self
             .conn
             .lock()
@@ -268,7 +264,91 @@ impl WorkingStateStore {
                  updated_at_ms = excluded.updated_at_ms",
             params![canonical_id, expires_at_ms, now_ms],
         )?;
-        enforce_state_cap_locked(&conn, max_state)?;
+        if enforce {
+            enforce_state_cap_locked(&conn, max_state)?;
+        }
+        Ok(())
+    }
+
+    /// Atomically persists all ingress working-state and audit updates in one SQLite transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn persist_ingress_batch(
+        &self,
+        canonical_id: &str,
+        seen: bool,
+        spray_quota: Option<u32>,
+        prev_peer: Option<&str>,
+        audit_entry: Option<&crate::engine::DecisionAuditEntry>,
+        expires_at_ms: i64,
+        now_ms: i64,
+        max_seen: usize,
+        max_state: usize,
+        max_audit: usize,
+    ) -> anyhow::Result<()> {
+        let enforce = self.should_enforce_caps_periodic();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Database lock poisoned during persist_ingress_batch"))?;
+        let tx = conn.unchecked_transaction()?;
+        if seen {
+            insert_seen_locked(&tx, canonical_id, expires_at_ms, now_ms)?;
+            if enforce {
+                enforce_seen_cap_locked(&tx, max_seen)?;
+            }
+        }
+        if let Some(quota) = spray_quota {
+            upsert_spray_quota_locked(&tx, canonical_id, quota, expires_at_ms, now_ms)?;
+        }
+        if let Some(peer_eid) = prev_peer {
+            record_delivered_peer_locked(&tx, canonical_id, peer_eid, expires_at_ms, now_ms)?;
+        }
+        if enforce && (spray_quota.is_some() || prev_peer.is_some()) {
+            enforce_state_cap_locked(&tx, max_state)?;
+        }
+        if let Some(entry) = audit_entry {
+            insert_audit_locked(&tx, entry)?;
+            if enforce {
+                enforce_audit_cap_locked(&tx, max_audit)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically persists all egress working-state and audit updates in one SQLite transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn persist_egress_batch(
+        &self,
+        canonical_id: &str,
+        delivered_peer: Option<&str>,
+        spray_quota: Option<u32>,
+        audit_entry: &crate::engine::DecisionAuditEntry,
+        expires_at_ms: i64,
+        now_ms: i64,
+        max_state: usize,
+        max_audit: usize,
+    ) -> anyhow::Result<()> {
+        let enforce = self.should_enforce_caps_periodic();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Database lock poisoned during persist_egress_batch"))?;
+        let tx = conn.unchecked_transaction()?;
+        if let Some(peer_eid) = delivered_peer {
+            record_delivered_peer_locked(&tx, canonical_id, peer_eid, expires_at_ms, now_ms)?;
+        }
+        if let Some(quota) = spray_quota {
+            upsert_spray_quota_locked(&tx, canonical_id, quota, expires_at_ms, now_ms)?;
+        }
+        if enforce && (delivered_peer.is_some() || spray_quota.is_some()) {
+            enforce_state_cap_locked(&tx, max_state)?;
+        }
+        insert_audit_locked(&tx, audit_entry)?;
+        if enforce {
+            enforce_audit_cap_locked(&tx, max_audit)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -334,38 +414,15 @@ impl WorkingStateStore {
         entry: &crate::engine::DecisionAuditEntry,
         max_entries: usize,
     ) -> anyhow::Result<()> {
+        let enforce = self.should_enforce_caps_periodic();
         let conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("Database lock poisoned during append_decision_audit"))?;
-        let id_i64 = i64::try_from(entry.id).unwrap_or(i64::MAX);
-        conn.execute(
-            "INSERT OR REPLACE INTO rego_decision_log
-             (id, timestamp, phase, bundle_id, source, destination, peer_eid, action, reason, route_key)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                id_i64,
-                entry.timestamp,
-                entry.phase,
-                entry.bundle_id,
-                entry.source,
-                entry.destination,
-                entry.peer_eid,
-                entry.action,
-                entry.reason,
-                entry.route_key,
-            ],
-        )?;
-        let cap = i64::try_from(max_entries.max(10)).unwrap_or(i64::MAX);
-        conn.execute(
-            "DELETE FROM rego_decision_log
-             WHERE id NOT IN (
-                 SELECT id FROM rego_decision_log
-                 ORDER BY id DESC
-                 LIMIT ?1
-             )",
-            params![cap],
-        )?;
+        insert_audit_locked(&conn, entry)?;
+        if enforce {
+            enforce_audit_cap_locked(&conn, max_entries)?;
+        }
         Ok(())
     }
 
@@ -378,6 +435,107 @@ impl WorkingStateStore {
         conn.execute("DELETE FROM rego_decision_log", [])?;
         Ok(())
     }
+}
+
+fn insert_seen_locked(
+    conn: &Connection,
+    canonical_id: &str,
+    expires_at_ms: i64,
+    now_ms: i64,
+) -> anyhow::Result<()> {
+    conn.execute(
+        "INSERT INTO rego_seen_bundles (canonical_id, expires_at_ms, updated_at_ms)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(canonical_id) DO UPDATE SET
+             expires_at_ms = MAX(expires_at_ms, excluded.expires_at_ms),
+             updated_at_ms = excluded.updated_at_ms",
+        params![canonical_id, expires_at_ms, now_ms],
+    )?;
+    Ok(())
+}
+
+fn upsert_spray_quota_locked(
+    conn: &Connection,
+    canonical_id: &str,
+    quota: u32,
+    expires_at_ms: i64,
+    now_ms: i64,
+) -> anyhow::Result<()> {
+    conn.execute(
+        "INSERT INTO rego_bundle_state (canonical_id, spray_quota, delivered_local, expires_at_ms, updated_at_ms)
+         VALUES (?1, ?2, 0, ?3, ?4)
+         ON CONFLICT(canonical_id) DO UPDATE SET
+             spray_quota = excluded.spray_quota,
+             expires_at_ms = MAX(expires_at_ms, excluded.expires_at_ms),
+             updated_at_ms = excluded.updated_at_ms",
+        params![canonical_id, i64::from(quota), expires_at_ms, now_ms],
+    )?;
+    Ok(())
+}
+
+fn record_delivered_peer_locked(
+    conn: &Connection,
+    canonical_id: &str,
+    peer_eid: &str,
+    expires_at_ms: i64,
+    now_ms: i64,
+) -> anyhow::Result<()> {
+    conn.execute(
+        "INSERT INTO rego_bundle_state (canonical_id, spray_quota, delivered_local, expires_at_ms, updated_at_ms)
+         VALUES (?1, NULL, 0, ?2, ?3)
+         ON CONFLICT(canonical_id) DO UPDATE SET
+             expires_at_ms = MAX(expires_at_ms, excluded.expires_at_ms),
+             updated_at_ms = excluded.updated_at_ms",
+        params![canonical_id, expires_at_ms, now_ms],
+    )?;
+    conn.execute(
+        "INSERT INTO rego_bundle_delivered_peers (canonical_id, peer_eid, expires_at_ms, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(canonical_id, peer_eid) DO UPDATE SET
+             expires_at_ms = MAX(expires_at_ms, excluded.expires_at_ms),
+             updated_at_ms = excluded.updated_at_ms",
+        params![canonical_id, peer_eid, expires_at_ms, now_ms],
+    )?;
+    Ok(())
+}
+
+fn insert_audit_locked(
+    conn: &Connection,
+    entry: &crate::engine::DecisionAuditEntry,
+) -> anyhow::Result<()> {
+    let id_i64 = i64::try_from(entry.id).unwrap_or(i64::MAX);
+    conn.execute(
+        "INSERT OR REPLACE INTO rego_decision_log
+         (id, timestamp, phase, bundle_id, source, destination, peer_eid, action, reason, route_key)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            id_i64,
+            entry.timestamp,
+            entry.phase,
+            entry.bundle_id,
+            entry.source,
+            entry.destination,
+            entry.peer_eid,
+            entry.action,
+            entry.reason,
+            entry.route_key,
+        ],
+    )?;
+    Ok(())
+}
+
+fn enforce_audit_cap_locked(conn: &Connection, max_entries: usize) -> anyhow::Result<()> {
+    let cap = i64::try_from(max_entries.max(10)).unwrap_or(i64::MAX);
+    conn.execute(
+        "DELETE FROM rego_decision_log
+         WHERE id NOT IN (
+             SELECT id FROM rego_decision_log
+             ORDER BY id DESC
+             LIMIT ?1
+         )",
+        params![cap],
+    )?;
+    Ok(())
 }
 
 fn prune_expired_locked(conn: &Connection, now_ms: i64) -> anyhow::Result<usize> {

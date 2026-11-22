@@ -22,7 +22,9 @@ import data.dtn.helpers
 default routes := []
 
 # Optional per-bundle routing decision evaluated by `RegoRib::decide(&bundle)`.
-# Returns null (or {"action": "FALLBACK"}) to delegate to DefaultRib.
+# Returns null (or {"action": "FALLBACK"}) to delegate to DefaultRib, and if
+# DefaultRib has no matching route, `RegoRib::decide` falls back to any
+# persisted `aprs_strict_next_hop` / `selected_route_key` in `REGO_BUNDLE_DECISION`.
 # Otherwise returns:
 #   {
 #     "action": "FORWARD" | "FORWARD_REPLICATE" | "WAIT" | "DROP" | "FALLBACK",

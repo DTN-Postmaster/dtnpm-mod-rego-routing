@@ -378,8 +378,11 @@ impl RegoRoutingEngine {
     }
 
     /// Attaches a persistent [`WorkingStateStore`] and hydrates in-memory caches
-    /// from SQLite before Hardy BPA recovery starts.
+    /// from SQLite before Hardy BPA recovery starts. Idempotent if already attached.
     pub fn attach_working_store(&self, store: WorkingStateStore) -> anyhow::Result<()> {
+        if self.current_working_store().is_some() {
+            return Ok(());
+        }
         let (max_seen, max_spray, max_audit) = {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
             (
@@ -981,32 +984,19 @@ impl RegoRoutingEngine {
         {
             let now_ms = now_unix_ms();
             let expires_at_ms = compute_bundle_expiry_ms(bundle, Some(metadata), now_ms);
-            if persist_seen
-                && let Err(err) = store.record_seen(&canonical_id, expires_at_ms, now_ms, max_seen)
-            {
-                warn!(bundle_id = %canonical_id, "Failed to persist seen bundle state: {err}");
-            }
-            if let Some(quota) = persist_quota
-                && let Err(err) =
-                    store.upsert_spray_quota(&canonical_id, quota, expires_at_ms, now_ms, max_spray)
-            {
-                warn!(bundle_id = %canonical_id, "Failed to persist initial Spray quota: {err}");
-            }
-            if let Some(prev_peer) = persist_prev_peer
-                && let Err(err) = store.record_delivered_peer(
-                    &canonical_id,
-                    &prev_peer,
-                    expires_at_ms,
-                    now_ms,
-                    max_spray,
-                )
-            {
-                warn!(bundle_id = %canonical_id, "Failed to persist previous-node peer delivery: {err}");
-            }
-            if let Some(entry) = persist_audit
-                && let Err(err) = store.append_decision_audit(&entry, max_audit)
-            {
-                warn!(bundle_id = %canonical_id, "Failed to persist ingress audit log: {err}");
+            if let Err(err) = store.persist_ingress_batch(
+                &canonical_id,
+                persist_seen,
+                persist_quota,
+                persist_prev_peer.as_deref(),
+                persist_audit.as_ref(),
+                expires_at_ms,
+                now_ms,
+                max_seen,
+                max_spray,
+                max_audit,
+            ) {
+                warn!(bundle_id = %canonical_id, "Failed to persist ingress working state batch: {err}");
             }
         }
 
@@ -1224,34 +1214,19 @@ impl RegoRoutingEngine {
         };
 
         if let Some(store) = self.current_working_store() {
-            if persist_peer.is_some() || persist_quota.is_some() {
-                let now_ms = now_unix_ms();
-                let expires_at_ms = compute_bundle_expiry_ms(bundle, Some(metadata), now_ms);
-                if let Some(peer_str) = persist_peer
-                    && let Err(err) = store.record_delivered_peer(
-                        &canonical_id,
-                        &peer_str,
-                        expires_at_ms,
-                        now_ms,
-                        max_spray,
-                    )
-                {
-                    warn!(bundle_id = %canonical_id, "Failed to persist egress delivered peer: {err}");
-                }
-                if let Some(local_q) = persist_quota
-                    && let Err(err) = store.upsert_spray_quota(
-                        &canonical_id,
-                        local_q,
-                        expires_at_ms,
-                        now_ms,
-                        max_spray,
-                    )
-                {
-                    warn!(bundle_id = %canonical_id, "Failed to persist egress Spray quota: {err}");
-                }
-            }
-            if let Err(err) = store.append_decision_audit(&audit_entry, max_audit) {
-                warn!(bundle_id = %canonical_id, "Failed to persist egress audit log: {err}");
+            let now_ms = now_unix_ms();
+            let expires_at_ms = compute_bundle_expiry_ms(bundle, Some(metadata), now_ms);
+            if let Err(err) = store.persist_egress_batch(
+                &canonical_id,
+                persist_peer.as_deref(),
+                persist_quota,
+                &audit_entry,
+                expires_at_ms,
+                now_ms,
+                max_spray,
+                max_audit,
+            ) {
+                warn!(bundle_id = %canonical_id, "Failed to persist egress working state batch: {err}");
             }
         }
 
