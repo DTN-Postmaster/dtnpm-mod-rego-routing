@@ -200,6 +200,10 @@ impl BoundedSeenCache {
         self.order.push_back(key);
     }
 
+    fn contains(&self, key: &str) -> bool {
+        self.set.contains(key)
+    }
+
     fn snapshot(&self) -> Vec<String> {
         self.order.iter().cloned().collect()
     }
@@ -531,7 +535,15 @@ impl RegoRoutingEngine {
     ) -> Result<Option<RibDecision>, RegoRoutingError> {
         let bundle_id_str = bundle.bpv7.primary.id.to_string();
         let canonical_id = canonical_bundle_key(&bundle.bpv7);
-        let (suite, config, blacklist_sources, neighbor_peers, spray_quota, delivered_peers) = {
+        let (
+            suite,
+            config,
+            blacklist_sources,
+            neighbor_peers,
+            spray_quota,
+            delivered_peers,
+            delivered_local,
+        ) = {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
             if !guard.suite.has_custom_decide() {
                 return Ok(None);
@@ -541,6 +553,7 @@ impl RegoRoutingEngine {
                 guard.peers.values().flatten().cloned().collect();
             let spray_quota = guard.spray_tracker.get(&canonical_id);
             let delivered_peers = guard.delivered_peers.snapshot(&canonical_id);
+            let delivered_local = guard.delivered_local.contains(&canonical_id);
             (
                 guard.suite.clone(),
                 guard.config.clone(),
@@ -548,6 +561,7 @@ impl RegoRoutingEngine {
                 neighbor_peers,
                 spray_quota,
                 delivered_peers,
+                delivered_local,
             )
         };
 
@@ -618,6 +632,7 @@ impl RegoRoutingEngine {
                 "aprs_strict_next_hop": aprs_strict_next_hop,
                 "treb_visited_nodes": treb_visited_nodes,
                 "delivered_peers": delivered_peers,
+                "delivered_local": delivered_local,
                 "payload_len": payload_len,
                 "block_types": block_types,
                 "previous_node": previous_node,
@@ -981,12 +996,97 @@ impl RegoRoutingEngine {
     /// Returns `true` if `bundle` has already been delivered to `peer_eid`.
     pub fn is_peer_delivered(&self, bundle: &Bundle, peer_eid: &str) -> bool {
         let key = canonical_bundle_key(bundle);
+        let target_norm = resolve_next_hop_eid(peer_eid);
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard.delivered_peers.peers.get(&key).is_some_and(|set| {
+            set.iter().any(|p| {
+                p == peer_eid || (target_norm.is_some() && resolve_next_hop_eid(p) == target_norm)
+            })
+        })
+    }
+
+    /// Returns `true` if `bundle` has already been tapped/delivered locally.
+    pub fn is_delivered_local(&self, bundle: &Bundle) -> bool {
+        let key = canonical_bundle_key(bundle);
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard.delivered_local.contains(&key)
+    }
+
+    /// Marks `bundle` as locally delivered in memory and persists the flag to SQLite.
+    pub fn mark_delivered_local(&self, bundle: &Bundle, metadata: Option<&BundleMetadata>) {
+        let key = canonical_bundle_key(bundle);
+        let max_spray = {
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            guard.delivered_local.insert(key.clone());
+            guard.config.max_spray_tracker
+        };
+        if let Some(store) = self.current_working_store() {
+            let now_ms = now_unix_ms();
+            let expires_at_ms = compute_bundle_expiry_ms(bundle, metadata, now_ms);
+            if let Err(err) = store.mark_delivered_local(&key, expires_at_ms, now_ms, max_spray) {
+                warn!(bundle_id = %key, "Failed to persist delivered_local state: {err}");
+            }
+        }
+    }
+
+    /// Returns `true` if `peer_eid` matches any enabled source blacklist pattern.
+    pub fn is_peer_blacklisted(&self, peer_eid: &str) -> bool {
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         guard
-            .delivered_peers
-            .peers
-            .get(&key)
-            .is_some_and(|set| set.contains(peer_eid))
+            .enabled_blacklist_sources()
+            .iter()
+            .any(|pattern| wildcard_match(pattern, peer_eid))
+    }
+
+    /// Resolves a forwarding action directly from the persisted `REGO_BUNDLE_DECISION` slot
+    /// when `DefaultRib` has no route (e.g. parked APRS bundles after restart when
+    /// `RegoRoutingAgent`'s ephemeral `Via` map was wiped).
+    pub fn resolve_staged_rib_fallback(
+        &self,
+        bundle: &hardy_bpa::bundle::Bundle,
+        connected_peers: &[(NodeId, u32)],
+    ) -> Option<hardy_bpa::routing::DispatchAction> {
+        let staged = bundle.metadata.slot(&crate::filter::REGO_BUNDLE_DECISION)?;
+        let target_eid = staged
+            .aprs_strict_next_hop
+            .as_deref()
+            .and_then(resolve_next_hop_eid)
+            .or_else(|| {
+                staged
+                    .selected_route_key
+                    .as_deref()
+                    .and_then(resolve_next_hop_eid)
+            })?;
+        let target_node = NodeId::try_from(target_eid).ok()?;
+        let canonical_target_eid = Eid::from(target_node.clone());
+        let canonical_target_str = canonical_target_eid.to_string();
+
+        if self.is_peer_blacklisted(&canonical_target_str) {
+            return None;
+        }
+        if self.is_peer_delivered(&bundle.bpv7, &canonical_target_str) {
+            return None;
+        }
+        if let Some(prev) = &bundle.metadata.extensions.previous_node
+            && resolve_next_hop_eid(&prev.to_string()).as_ref() == Some(&canonical_target_eid)
+        {
+            return None;
+        }
+        if staged
+            .treb_visited_nodes
+            .iter()
+            .any(|visited| resolve_next_hop_eid(visited).as_ref() == Some(&canonical_target_eid))
+        {
+            return None;
+        }
+
+        let (_, peer) = connected_peers.iter().find(|(n, _)| *n == target_node)?;
+        let retain = staged.selected_route_action.as_deref() == Some("FORWARD_REPLICATE");
+        Some(hardy_bpa::routing::DispatchAction::Forward {
+            peer: *peer,
+            next_hop: canonical_target_eid,
+            retain,
+        })
     }
 
     /// Seeds or updates the local Spray-and-Wait quota tracker for `bundle`.
@@ -1181,6 +1281,35 @@ fn push_audit_locked(
         reason: reason.to_string(),
         route_key,
     });
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 /// Builds canonical deduplication identifier `<source>@<time>#<seq>`.

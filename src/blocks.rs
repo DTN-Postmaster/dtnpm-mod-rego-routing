@@ -53,6 +53,8 @@ pub struct StagedBundleDecision {
     pub ingress_mutations: Vec<PolicyMutation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_route_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_route_action: Option<String>,
     #[serde(default)]
     pub has_aprs_trajectory: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

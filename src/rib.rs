@@ -99,8 +99,16 @@ impl Rib for RegoRib {
         let rego_decision = match self.engine.evaluate_rib_decide(bundle, &connected_peers) {
             Ok(Some(dec)) => dec,
             Ok(None) => {
+                if let Some(fallback) = default_decision.action {
+                    return Decision {
+                        action: Some(fallback),
+                        seen,
+                    };
+                }
                 return Decision {
-                    action: default_decision.action,
+                    action: self
+                        .engine
+                        .resolve_staged_rib_fallback(bundle, &connected_peers),
                     seen,
                 };
             }
@@ -114,10 +122,20 @@ impl Rib for RegoRib {
         };
 
         match rego_decision.action.as_str() {
-            "FALLBACK" => Decision {
-                action: default_decision.action,
-                seen,
-            },
+            "FALLBACK" => {
+                if let Some(fallback) = default_decision.action {
+                    return Decision {
+                        action: Some(fallback),
+                        seen,
+                    };
+                }
+                Decision {
+                    action: self
+                        .engine
+                        .resolve_staged_rib_fallback(bundle, &connected_peers),
+                    seen,
+                }
+            }
             "WAIT" => Decision { action: None, seen },
             "DROP" => {
                 let reason = rego_decision

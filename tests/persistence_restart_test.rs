@@ -393,3 +393,230 @@ async fn spray_and_wait_quota_delivered_peers_and_seen_cache_survive_bpa_restart
         bpa.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aprs_strict_path_parked_bundle_survives_bpa_restart_with_default_routing_rego() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let db_dir = temp.path().join("meta");
+    let payload_dir = temp.path().join("payloads");
+    let app_dir = temp.path().join("app");
+    std::fs::create_dir_all(&db_dir).expect("mkdir meta");
+    std::fs::create_dir_all(&payload_dir).expect("mkdir payloads");
+    std::fs::create_dir_all(&app_dir).expect("mkdir app");
+
+    let local_node: NodeId = "dtn://statb/".parse().expect("local node");
+    let statc_node: NodeId = "dtn://statc/".parse().expect("statc node");
+    let stata_node: NodeId = "dtn://stata/".parse().expect("stata node");
+    let src_eid: Eid = "dtn://stata/files".parse().expect("src eid");
+    let dst_eid: Eid = "dtn://statd/files".parse().expect("dst eid");
+
+    let mut builder = Builder::new(src_eid, dst_eid)
+        .with_lifetime(Duration::from_secs(3600))
+        .with_payload(Cow::Borrowed(b"aprs-restart-payload"));
+    builder = apply_routing_extensions(builder, Some(16), Some("STATA,STATB,STATC"), None)
+        .expect("apply aprs extensions");
+    let (_bundle_obj, raw_vec) = builder
+        .build(CreationTimestamp::now())
+        .expect("build aprs bundle");
+    let raw_bytes = Bytes::from(raw_vec);
+
+    // --- Run 1: STATC offline, default routing.rego (has_custom_decide == false) -> bundle parks in Waiting ---
+    {
+        let internal_storage = InternalStorage::new_disk(&app_dir).expect("app storage 1");
+        let meta_store = Arc::new(SqliteStorage::new(
+            Some(db_dir.clone()),
+            Some("bundles.db".to_string()),
+            true,
+        ));
+        let bundle_store = Arc::new(LocalDiskStorage::new(
+            Some(payload_dir.clone()),
+            Some(false),
+            true,
+        ));
+        let cfg = RegoRoutingConfig {
+            local_eid: "dtn://statb/".to_string(),
+            node_eids: vec!["dtn://statb/".to_string()],
+            callsign: Some("STATB".to_string()),
+            record_treb: true,
+            ..Default::default()
+        };
+        let module = Arc::new(RegoRoutingModule::with_config(cfg).expect("module 1"));
+        module
+            .attach_storage(internal_storage.connection())
+            .expect("attach storage 1");
+
+        let (cla, mut forwarded_rx) = MockCla::new();
+        let engine = module.engine().clone();
+        let bpa = Arc::new(
+            Bpa::builder()
+                .node_ids([local_node.clone()].as_slice().try_into().unwrap())
+                .metadata_storage(meta_store)
+                .bundle_storage(bundle_store)
+                .poll_channel_depth(NonZeroU64::new(16).unwrap().try_into().unwrap())
+                .add_filters(build_filter_pack(module.engine().clone()))
+                .cla("mock", cla.clone(), None, ClaInit::default())
+                .routing_agent("rego_routing".to_string(), module.routing_agent().clone())
+                .rib(move |default_rib| Arc::new(RegoRib::new(default_rib, engine)))
+                .build()
+                .await
+                .expect("build bpa 1"),
+        );
+
+        bpa.start(true).await;
+
+        let mut inbound = raw_bytes;
+        let sink = cla.sink.get().expect("cla sink 1");
+        assert_eq!(
+            sink.dispatch(Some(&stata_node), None, &mut inbound)
+                .await
+                .expect("dispatch 1"),
+            Acceptance::Accepted
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            forwarded_rx.try_recv().is_err(),
+            "bundle must remain parked while STATC is offline"
+        );
+
+        bpa.shutdown().await;
+    }
+
+    // --- Run 2: fresh BPA + empty RegoRoutingAgent dynamic Via table, STATC connects -> forwards! ---
+    {
+        let internal_storage = InternalStorage::new_disk(&app_dir).expect("app storage 2");
+        let meta_store = Arc::new(SqliteStorage::new(
+            Some(db_dir.clone()),
+            Some("bundles.db".to_string()),
+            true,
+        ));
+        let bundle_store = Arc::new(LocalDiskStorage::new(
+            Some(payload_dir.clone()),
+            Some(false),
+            true,
+        ));
+        let cfg = RegoRoutingConfig {
+            local_eid: "dtn://statb/".to_string(),
+            node_eids: vec!["dtn://statb/".to_string()],
+            callsign: Some("STATB".to_string()),
+            record_treb: true,
+            ..Default::default()
+        };
+        let module = Arc::new(RegoRoutingModule::with_config(cfg).expect("module 2"));
+        module
+            .attach_storage(internal_storage.connection())
+            .expect("attach storage 2");
+
+        let (cla, mut forwarded_rx) = MockCla::new();
+        let engine = module.engine().clone();
+        let bpa = Arc::new(
+            Bpa::builder()
+                .node_ids([local_node].as_slice().try_into().unwrap())
+                .metadata_storage(meta_store)
+                .bundle_storage(bundle_store)
+                .poll_channel_depth(NonZeroU64::new(16).unwrap().try_into().unwrap())
+                .add_filters(build_filter_pack(module.engine().clone()))
+                .cla("mock", cla.clone(), None, ClaInit::default())
+                .routing_agent("rego_routing".to_string(), module.routing_agent().clone())
+                .rib(move |default_rib| Arc::new(RegoRib::new(default_rib, engine)))
+                .build()
+                .await
+                .expect("build bpa 2"),
+        );
+
+        bpa.start(true).await;
+
+        cla.connect_peer(statc_node).await;
+        let (peer_addr, fwd_bytes) = timeout(Duration::from_secs(3), forwarded_rx.recv())
+            .await
+            .expect("statc wakeup timeout")
+            .expect("statc channel");
+        assert_eq!(peer_addr, "dtn://statc/");
+
+        let parsed = parse(fwd_bytes.clone()).expect("parse forwarded aprs bundle");
+        let summary = extract_routing_extensions(&parsed.bundle, &fwd_bytes);
+        assert_eq!(
+            summary.aprs_path_formatted.as_deref(),
+            Some("STATA,STATB*,STATC")
+        );
+        let treb = summary.treb.expect("expected TREB block on egress");
+        assert!(
+            treb.hops.iter().any(|h| h.node_eid == "dtn://statb/"),
+            "expected dtn://statb/ in TREB hops: {:?}",
+            treb.hops
+        );
+
+        bpa.shutdown().await;
+    }
+}
+
+#[test]
+fn delivered_local_working_state_survives_restart_and_exposed_to_rib_decide() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let app_dir = temp.path().join("app");
+    std::fs::create_dir_all(&app_dir).expect("mkdir app");
+
+    let custom_routing = r#"
+package dtn.routing
+
+import rego.v1
+
+default routes := []
+
+decide := {"action": "WAIT"} if {
+    input.bundle.delivered_local == true
+} else := {"action": "FALLBACK"}
+"#
+    .to_string();
+
+    let (bpv7_bundle, _) = Builder::new(
+        "dtn://src/app".parse().expect("src"),
+        "dtn://dst/app".parse().expect("dst"),
+    )
+    .with_payload(Cow::Borrowed(b"tap"))
+    .build(CreationTimestamp::now())
+    .expect("build test bundle");
+
+    // --- Run 1: mark delivered_local in engine #1 ---
+    {
+        let storage1 = InternalStorage::new_disk(&app_dir).expect("app storage 1");
+        let cfg1 = RegoRoutingConfig {
+            custom_routing_rego: Some(custom_routing.clone()),
+            ..Default::default()
+        };
+        let module1 = RegoRoutingModule::with_config(cfg1).expect("module 1");
+        module1
+            .attach_storage(storage1.connection())
+            .expect("attach storage 1");
+
+        assert!(!module1.engine().is_delivered_local(&bpv7_bundle));
+        module1.engine().mark_delivered_local(&bpv7_bundle, None);
+        assert!(module1.engine().is_delivered_local(&bpv7_bundle));
+    }
+
+    // --- Run 2: fresh engine #2 on same SQLite DB sees delivered_local == true ---
+    {
+        let storage2 = InternalStorage::new_disk(&app_dir).expect("app storage 2");
+        let cfg2 = RegoRoutingConfig {
+            custom_routing_rego: Some(custom_routing),
+            ..Default::default()
+        };
+        let module2 = RegoRoutingModule::with_config(cfg2).expect("module 2");
+        module2
+            .attach_storage(storage2.connection())
+            .expect("attach storage 2");
+
+        assert!(module2.engine().is_delivered_local(&bpv7_bundle));
+
+        let bpa_bundle = hardy_bpa::bundle::Bundle {
+            bpv7: bpv7_bundle,
+            metadata: hardy_bpa::bundle::BundleMetadata::originated(),
+            status: hardy_bpa::bundle::BundleStatus::New,
+        };
+        let decision = module2
+            .engine()
+            .evaluate_rib_decide(&bpa_bundle, &[])
+            .expect("evaluate_rib_decide")
+            .expect("custom decide result");
+        assert_eq!(decision.action, "WAIT");
+    }
+}

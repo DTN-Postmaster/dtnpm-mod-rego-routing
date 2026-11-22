@@ -101,6 +101,7 @@ impl Classifier for RegoIngressClassifier {
             generate_status_report: decision.generate_status_report,
             ingress_mutations: decision.mutations.clone(),
             selected_route_key: decision.route_key.clone(),
+            selected_route_action: decision.route_action.clone(),
             has_aprs_trajectory: has_aprs,
             aprs_strict_next_hop,
             treb_visited_nodes,
