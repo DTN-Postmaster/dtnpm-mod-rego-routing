@@ -4,10 +4,4 @@ ignore = [
     # affects SQLite's optional `session` extension only.
     # dtnpm-mod-rego-routing does not enable or invoke SQLite's session extension.
     "RUSTSEC-2026-0459",
-    # VEX / Not Affected: RUSTSEC-2026-0592 (url <=2.5.8, GHSA-hrj5-67jp-wqp9)
-    # affects `url::Url::origin()` / `url::quirks::origin()` on nested `blob:` URLs.
-    # `url` is only pulled in via dev-dependency `reqwest` and unused `tower-http/follow-redirect`;
-    # neither `dtnpm-mod-rego-routing` nor `dtnpm-web-core` calls `Url::origin()`.
-    # Remove this exclusion once `url >= 2.5.9` is compatible with MSRV 1.95.
-    "RUSTSEC-2026-0592",
 ]
