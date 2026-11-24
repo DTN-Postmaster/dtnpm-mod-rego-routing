@@ -4,17 +4,20 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use dtnpm_web_core::ModuleContext;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use time::OffsetDateTime;
 
+use crate::ansrvr::{AnsrvrGroupSummary, AnsrvrStore};
 use crate::engine::{
-    BlacklistEntry, DecisionAuditEntry, RegoRoutingConfig, RegoRoutingEngine, validate_eid_pattern,
+    BlacklistEntry, DecisionAuditEntry, RegoRoutingConfig, RegoRoutingEngine, resolve_next_hop_eid,
+    validate_eid_pattern,
 };
 use crate::policy::PolicySources;
+use crate::working_state::now_unix_ms;
 
 /// Shared Axum router state pairing DTN Postmaster's [`ModuleContext`]
 /// with the live [`RegoRoutingEngine`] used by Hardy's BPA filters.
@@ -411,4 +414,67 @@ pub async fn list_decisions(State(state): State<RegoRouteState>) -> Json<Vec<Dec
 pub async fn clear_decisions(State(state): State<RegoRouteState>) -> StatusCode {
     state.engine.clear_decision_log();
     StatusCode::NO_CONTENT
+}
+
+/// Query parameters for `DELETE /groups/{group}`.
+#[derive(Debug, Deserialize)]
+pub struct RemoveGroupMemberQuery {
+    pub member: String,
+}
+
+/// `GET /groups` - Lists all active ANSRVR groups and their subscribers.
+pub async fn list_groups(
+    State(state): State<RegoRouteState>,
+) -> Result<Json<Vec<AnsrvrGroupSummary>>, ApiErr> {
+    let store = AnsrvrStore::new(state.ctx.internal_storage.connection());
+    let now_ms = now_unix_ms();
+    let _ = store.prune_expired(now_ms);
+    let groups = store
+        .list_groups(now_ms)
+        .map_err(|e| err_response(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(groups))
+}
+
+/// `DELETE /groups/{group}?member=<node_eid>` - Removes a subscriber from an ANSRVR group.
+pub async fn delete_group_member(
+    State(state): State<RegoRouteState>,
+    Path(group): Path<String>,
+    Query(query): Query<RemoveGroupMemberQuery>,
+) -> Result<StatusCode, ApiErr> {
+    let group_key = group.trim().to_ascii_uppercase();
+    if group_key.is_empty() {
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            "Group name cannot be empty",
+        ));
+    }
+    let member_raw = query.member.trim();
+    if member_raw.is_empty() {
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            "Query parameter 'member' cannot be empty",
+        ));
+    }
+
+    let member_node_eid = resolve_next_hop_eid(member_raw)
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| member_raw.to_string());
+
+    let store = AnsrvrStore::new(state.ctx.internal_storage.connection());
+    let removed = store
+        .remove_member(&group_key, &member_node_eid)
+        .map_err(|e| err_response(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if !removed {
+        return Err(err_response(
+            StatusCode::NOT_FOUND,
+            "Group subscription not found",
+        ));
+    }
+
+    let now_ms = now_unix_ms();
+    let updated = store
+        .active_group_node_map(now_ms)
+        .map_err(|e| err_response(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    state.engine.set_group_members(updated);
+    Ok(StatusCode::NO_CONTENT)
 }

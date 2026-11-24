@@ -91,6 +91,18 @@ eligible_aprs_alias_peers := [peer |
 	not peer_already_visited_or_delivered(peer)
 ]
 
+# 3b. Active APRS ANSRVR group alias hop: constrained to peers subscribed to that group.
+eligible_aprs_group_peers := [peer |
+	active_alias := object.get(input.bundle, "aprs_active_alias", null)
+	is_string(active_alias)
+	active_alias != ""
+	some peer in input.peers
+	helpers.peer_allowed(peer, input.node)
+	not is_local_node(peer.peer_eid)
+	helpers.peer_in_group(peer, active_alias)
+	not peer_already_visited_or_delivered(peer)
+]
+
 # 4. Any non-blacklisted, unvisited connected relay for Spray-and-Wait.
 eligible_snw_peers := [peer |
 	some peer in input.peers
@@ -133,6 +145,16 @@ decide := {"action": "WAIT"} if {
 	is_string(active_alias)
 	active_alias != ""
 	count(eligible_aprs_alias_peers) > 0
+} else := {
+	"action": "FORWARD",
+	"next_hop": eligible_aprs_group_peers[0].peer_eid,
+	"peer_id": object.get(eligible_aprs_group_peers[0], "peer_id", null),
+	"retain": true,
+} if {
+	active_alias := object.get(input.bundle, "aprs_active_alias", null)
+	is_string(active_alias)
+	active_alias != ""
+	count(eligible_aprs_group_peers) > 0
 } else := {"action": "WAIT"} if {
 	active_alias := object.get(input.bundle, "aprs_active_alias", null)
 	is_string(active_alias)

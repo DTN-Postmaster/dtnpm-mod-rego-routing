@@ -142,6 +142,12 @@ peer_matches_alias(peer, alias_name) if {
 	lower(a) == lower(alias_name)
 }
 
+# Returns true if `peer` is currently subscribed to ANSRVR group `group_name` (case-insensitive).
+peer_in_group(peer, group_name) if {
+	some g in object.get(peer, "groups", [])
+	lower(g) == lower(group_name)
+}
+
 # Configurable TREB block type (default 201).
 treb_block_type(node) := object.get(node, "treb_block_type", constants.default_block_type_treb)
 

@@ -304,6 +304,7 @@ struct RegoRoutingState {
     route_tx: Option<tokio::sync::mpsc::Sender<DynamicRouteCommand>>,
     peers: HashMap<(String, String), Vec<NeighborPeer>>,
     cla_aliases: HashMap<String, Vec<String>>,
+    group_members: HashMap<String, Vec<String>>,
     reconcile_notify: Arc<tokio::sync::Notify>,
     rib_policy_notify: Arc<tokio::sync::Notify>,
     policy_version: Arc<AtomicU64>,
@@ -367,6 +368,7 @@ impl RegoRoutingEngine {
                 route_tx: None,
                 peers: HashMap::new(),
                 cla_aliases: HashMap::new(),
+                group_members: HashMap::new(),
                 reconcile_notify: Arc::new(tokio::sync::Notify::new()),
                 rib_policy_notify: Arc::new(tokio::sync::Notify::new()),
                 policy_version: Arc::new(AtomicU64::new(0)),
@@ -483,6 +485,68 @@ impl RegoRoutingEngine {
         rib_notify.notify_one();
     }
 
+    /// Replaces the active ANSRVR group -> member node EIDs map and notifies RIB pollers.
+    pub fn set_group_members(&self, groups: HashMap<String, Vec<String>>) {
+        let mut normalized: HashMap<String, Vec<String>> = HashMap::with_capacity(groups.len());
+        for (raw_group, members) in groups {
+            let group_key = raw_group.trim().to_ascii_uppercase();
+            if group_key.is_empty() {
+                continue;
+            }
+            let mut set = BTreeSet::new();
+            for raw_member in members {
+                let trimmed = raw_member.trim();
+                if let Some(eid) = resolve_next_hop_eid(trimmed) {
+                    set.insert(eid.to_string());
+                } else if !trimmed.is_empty() {
+                    set.insert(trimmed.to_string());
+                }
+            }
+            if !set.is_empty() {
+                normalized.insert(group_key, set.into_iter().collect());
+            }
+        }
+        let (reconcile_notify, rib_notify) = {
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            guard.group_members = normalized;
+            guard.bump_policy_version()
+        };
+        reconcile_notify.notify_one();
+        rib_notify.notify_one();
+    }
+
+    /// Returns a snapshot of active ANSRVR group -> member node EIDs.
+    #[must_use]
+    pub fn group_members_snapshot(&self) -> HashMap<String, Vec<String>> {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard.group_members.clone()
+    }
+
+    /// Returns all reserved transport, CLA, and trapped aliases that cannot be used as group names.
+    #[must_use]
+    pub fn reserved_cla_aliases(&self) -> Vec<String> {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut set = BTreeSet::new();
+        for builtin in ["TCPCL", "LTP", "HQFBP", "MERCURY"] {
+            set.insert(builtin.to_string());
+        }
+        for aliases in guard.cla_aliases.values() {
+            for a in aliases {
+                let t = a.trim();
+                if !t.is_empty() {
+                    set.insert(t.to_ascii_uppercase());
+                }
+            }
+        }
+        for a in &guard.config.trapped_aliases {
+            let t = a.trim();
+            if !t.is_empty() {
+                set.insert(t.to_ascii_uppercase());
+            }
+        }
+        set.into_iter().collect()
+    }
+
     /// Records or updates connected neighbor peers for `(cla_name, cla_addr)` and
     /// triggers declarative RIB reconciliation.
     pub fn upsert_peers(
@@ -547,23 +611,28 @@ impl RegoRoutingEngine {
 
     /// Evaluates `data.dtn.routing.routes` against the current node state and connected neighbor peers.
     pub fn evaluate_routing_table(&self) -> Result<Vec<DesiredRoute>, RegoRoutingError> {
-        let (suite, config, blacklist_sources, peers, supported_aliases) = {
+        let (suite, config, blacklist_sources, peers, supported_aliases, group_members) = {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
             let blacklist_sources = guard.enabled_blacklist_sources();
             let mut peers: Vec<NeighborPeer> = guard.peers.values().flatten().cloned().collect();
             peers.sort_by(|a, b| a.peer_eid.cmp(&b.peer_eid));
-            let supported_aliases = effective_supported_aliases(&guard.config, &guard.cla_aliases);
+            let supported_aliases = effective_supported_aliases(
+                &guard.config,
+                &guard.cla_aliases,
+                &guard.group_members,
+            );
             (
                 guard.suite.clone(),
                 guard.config.clone(),
                 blacklist_sources,
                 peers,
                 supported_aliases,
+                guard.group_members.clone(),
             )
         };
 
         let input = serde_json::json!({
-            "node": build_routing_node_json(&config, &blacklist_sources, &supported_aliases),
+            "node": build_routing_node_json(&config, &blacklist_sources, &supported_aliases, &group_members),
             "peers": peers,
             "current_dtn_time_ms": DtnTime::now().millisecs(),
         });
@@ -585,6 +654,7 @@ impl RegoRoutingEngine {
             blacklist_sources,
             neighbor_peers,
             supported_aliases,
+            group_members,
             spray_quota,
             delivered_peers,
             delivered_local,
@@ -602,7 +672,11 @@ impl RegoRoutingEngine {
                     .then_with(|| a.cla_name.cmp(&b.cla_name))
                     .then_with(|| a.cla_addr.cmp(&b.cla_addr))
             });
-            let supported_aliases = effective_supported_aliases(&guard.config, &guard.cla_aliases);
+            let supported_aliases = effective_supported_aliases(
+                &guard.config,
+                &guard.cla_aliases,
+                &guard.group_members,
+            );
             let spray_quota = guard.spray_tracker.get(&canonical_id);
             let delivered_peers = guard.delivered_peers.snapshot(&canonical_id);
             let delivered_local = guard.delivered_local.contains(&canonical_id);
@@ -612,6 +686,7 @@ impl RegoRoutingEngine {
                 blacklist_sources,
                 neighbor_peers,
                 supported_aliases,
+                guard.group_members.clone(),
                 spray_quota,
                 delivered_peers,
                 delivered_local,
@@ -631,6 +706,18 @@ impl RegoRoutingEngine {
                     .filter(|p| p.peer_eid == peer_eid)
                     .collect();
                 let meta = matching.get(idx).or_else(|| matching.first()).copied();
+                let peer_norm = resolve_next_hop_eid(&peer_eid);
+                let mut peer_groups: Vec<String> = group_members
+                    .iter()
+                    .filter_map(|(grp, members)| {
+                        let in_group = members.iter().any(|m| {
+                            m == &peer_eid
+                                || (peer_norm.is_some() && resolve_next_hop_eid(m) == peer_norm)
+                        });
+                        in_group.then(|| grp.clone())
+                    })
+                    .collect();
+                peer_groups.sort();
                 serde_json::json!({
                     "peer_eid": peer_eid,
                     "node_id": node_id.to_string(),
@@ -639,6 +726,7 @@ impl RegoRoutingEngine {
                     "cla_type": meta.map(|m| m.cla_type.as_str()).unwrap_or(""),
                     "cla_addr": meta.map(|m| m.cla_addr.as_str()).unwrap_or(""),
                     "cla_aliases": meta.map(|m| m.cla_aliases.clone()).unwrap_or_default(),
+                    "groups": peer_groups,
                 })
             })
             .collect();
@@ -711,7 +799,7 @@ impl RegoRoutingEngine {
                 "spray_quota": spray_quota,
             },
             "peers": peers_json,
-            "node": build_routing_node_json(&config, &blacklist_sources, &supported_aliases),
+            "node": build_routing_node_json(&config, &blacklist_sources, &supported_aliases, &group_members),
             "current_dtn_time_ms": DtnTime::now().millisecs(),
         });
 
@@ -953,7 +1041,11 @@ impl RegoRoutingEngine {
                 .filter(|b| b.enabled)
                 .map(|b| b.eid_pattern.clone())
                 .collect();
-            let supported_aliases = effective_supported_aliases(&guard.config, &guard.cla_aliases);
+            let supported_aliases = effective_supported_aliases(
+                &guard.config,
+                &guard.cla_aliases,
+                &guard.group_members,
+            );
             (
                 guard.suite.clone(),
                 guard.config.clone(),
@@ -1197,7 +1289,11 @@ impl RegoRoutingEngine {
         let canonical_id = canonical_bundle_key(bundle);
         let (suite, config, tracked_quota, supported_aliases) = {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-            let supported_aliases = effective_supported_aliases(&guard.config, &guard.cla_aliases);
+            let supported_aliases = effective_supported_aliases(
+                &guard.config,
+                &guard.cla_aliases,
+                &guard.group_members,
+            );
             (
                 guard.suite.clone(),
                 guard.config.clone(),
@@ -1690,6 +1786,7 @@ pub fn build_bundle_json<'a>(
 fn effective_supported_aliases(
     config: &RegoRoutingConfig,
     cla_aliases: &HashMap<String, Vec<String>>,
+    group_members: &HashMap<String, Vec<String>>,
 ) -> Vec<String> {
     let mut set = BTreeSet::new();
     for raw in &config.supported_aliases {
@@ -1706,6 +1803,12 @@ fn effective_supported_aliases(
             }
         }
     }
+    for group_name in group_members.keys() {
+        let trimmed = group_name.trim();
+        if !trimmed.is_empty() {
+            set.insert(trimmed.to_ascii_uppercase());
+        }
+    }
     set.into_iter().collect()
 }
 
@@ -1713,6 +1816,7 @@ fn build_routing_node_json(
     config: &RegoRoutingConfig,
     blacklist_sources: &[String],
     supported_aliases: &[String],
+    group_members: &HashMap<String, Vec<String>>,
 ) -> serde_json::Value {
     serde_json::json!({
         "local_eid": config.local_eid,
@@ -1721,6 +1825,7 @@ fn build_routing_node_json(
         "is_digipeater": config.is_digipeater,
         "supported_aliases": supported_aliases,
         "trapped_aliases": config.trapped_aliases,
+        "group_members": group_members,
         "hop_limit": config.hop_limit,
         "treb_block_type": config.treb_block_type,
         "record_treb": config.record_treb,

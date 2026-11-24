@@ -4,13 +4,14 @@
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use dtnpm_web_core::{ModuleContext, WebModule};
 use hardy_async::async_trait;
 use hardy_bpa::filter::pack::FilterPack;
 use rusqlite::Connection;
 
 pub mod agent;
+pub mod ansrvr;
 pub mod blocks;
 pub mod engine;
 pub mod error;
@@ -21,6 +22,10 @@ pub mod routes;
 pub mod working_state;
 
 pub use agent::RegoRoutingAgent;
+pub use ansrvr::{
+    AnsrvrCommand, AnsrvrConfig, AnsrvrGroupSummary, AnsrvrService, AnsrvrStore,
+    AnsrvrSubscription, parse_ansrvr_command, validate_group_name,
+};
 pub use engine::{
     BlacklistEntry, DecisionAuditEntry, DynamicRouteCommand, NeighborPeer, RegoRoutingConfig,
     RegoRoutingEngine,
@@ -92,9 +97,16 @@ impl RegoRoutingModule {
                 .map_err(|_| anyhow::anyhow!("Database lock poisoned during attach_storage"))?;
             guard.execute_batch(INITIAL_SCHEMA_SQL)?;
             WorkingStateStore::migrate(&guard)?;
+            ansrvr::AnsrvrStore::migrate(&guard)?;
             read_admin_storage(&guard)?
         };
         self.apply_admin_storage(entries, policy_row)?;
+        let ansrvr_store = ansrvr::AnsrvrStore::new(conn.clone());
+        let now_ms = working_state::now_unix_ms();
+        let _ = ansrvr_store.prune_expired(now_ms);
+        if let Ok(groups) = ansrvr_store.active_group_node_map(now_ms) {
+            self.engine.set_group_members(groups);
+        }
         self.engine
             .attach_working_store(WorkingStateStore::new(conn))?;
         Ok(())
@@ -205,6 +217,7 @@ impl WebModule for RegoRoutingModule {
     fn migrate(&self, conn: &Connection) -> anyhow::Result<()> {
         conn.execute_batch(INITIAL_SCHEMA_SQL)?;
         WorkingStateStore::migrate(conn)?;
+        ansrvr::AnsrvrStore::migrate(conn)?;
         self.load_from_storage(conn)?;
         Ok(())
     }
@@ -243,6 +256,8 @@ impl WebModule for RegoRoutingModule {
             )
             .route("/decisions", get(routes::list_decisions))
             .route("/decisions/clear", post(routes::clear_decisions))
+            .route("/groups", get(routes::list_groups))
+            .route("/groups/{group}", delete(routes::delete_group_member))
             .with_state(state)
     }
 }
