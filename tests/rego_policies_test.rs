@@ -16,7 +16,7 @@ fn base_node() -> serde_json::Value {
         "node_eids": ["dtn://node-b/", "F4XYZ-1"],
         "callsign": "F4XYZ-1",
         "is_digipeater": true,
-        "supported_aliases": ["WIDE1", "WIDE2"],
+        "supported_aliases": ["WIDE"],
         "trapped_aliases": ["WIDE3", "WIDE4"],
         "hop_limit": 16,
         "treb_block_type": 201,
@@ -226,7 +226,7 @@ fn aprs_trajectory_and_treb_past_path_loop_prevention() {
                     "trajectory_control": {
                         "active_hop_index": 0,
                         "path_elements": [
-                            { "target_type": 2, "scope_name": "WIDE1", "max_count": 1, "remaining_count": 1, "completed": false },
+                            { "target_type": 2, "scope_name": "WIDE", "max_count": 1, "remaining_count": 1, "completed": false },
                             { "target_type": 1, "target_id": "dtn://aprs-igate/", "completed": false }
                         ]
                     }
@@ -259,7 +259,7 @@ fn aprs_trajectory_and_treb_past_path_loop_prevention() {
                     "trajectory_control": {
                         "active_hop_index": 0,
                         "path_elements": [
-                            { "target_type": 2, "scope_name": "WIDE3", "max_count": 3, "remaining_count": 3, "completed": false }
+                            { "target_type": 2, "scope_name": "WIDE", "max_count": 3, "remaining_count": 3, "completed": false }
                         ]
                     }
                 }
@@ -969,7 +969,7 @@ fn aprs_fast_forward_when_upstream_hop_unmodified_at_b() {
                     "trajectory_control": {
                         "active_hop_index": 0,
                         "path_elements": [
-                            { "target_type": 2, "scope_name": "WIDE1", "max_count": 1, "remaining_count": 1, "completed": false },
+                            { "target_type": 2, "scope_name": "WIDE", "max_count": 1, "remaining_count": 1, "completed": false },
                             { "target_type": 1, "target_id": "STATB", "completed": false },
                             { "target_type": 1, "target_id": "STATC", "completed": false }
                         ]
@@ -1394,6 +1394,42 @@ fn unified_default_routing_cla_aliases_source_exclusion_and_fallback() {
             .mutations
             .iter()
             .any(|m| m.operation == "MUTATE_APRS_ALIAS"),
-        "WIDE1 must not be serviced by default when supported_aliases is empty"
+        "WIDE1-1 must not be serviced by default when supported_aliases is empty"
     );
+
+    // 7. New n-N bounds enforcement in Rego: max_count > 7 or remaining_count > max_count -> DROP
+    let mut nn_node = base_node();
+    nn_node["supported_aliases"] = serde_json::json!(["VHF", "WIDE"]);
+    nn_node["trapped_aliases"] = serde_json::json!(["WIDE3"]);
+    for (scope, max_c, rem_c, expected_action) in [
+        ("VHF", 2, 2, "ACCEPT"),
+        ("WIDE", 2, 2, "ACCEPT"),
+        ("WIDE", 3, 3, "DROP"), // trapped by "WIDE3"
+        ("VHF", 8, 8, "DROP"),  // violates New n-N max_count <= 7
+        ("VHF", 2, 3, "DROP"),  // violates New n-N remaining_count <= max_count
+    ] {
+        let dec = suite
+            .evaluate_ingress(&serde_json::json!({
+                "bundle": base_bundle("dtn://stata/app", "dtn://statc/app", vec![
+                    serde_json::json!({
+                        "block_type": 200,
+                        "payload": {
+                            "trajectory_control": {
+                                "active_hop_index": 0,
+                                "path_elements": [
+                                    { "target_type": 2, "scope_name": scope, "max_count": max_c, "remaining_count": rem_c, "completed": false }
+                                ]
+                            }
+                        }
+                    })
+                ]),
+                "node": nn_node,
+                "current_dtn_time_ms": 5000,
+            }))
+            .expect("eval nn");
+        assert_eq!(
+            dec.action, expected_action,
+            "failed for {scope}{max_c}-{rem_c}"
+        );
+    }
 }

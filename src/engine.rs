@@ -250,7 +250,7 @@ impl BoundedDeliveredPeers {
         }
     }
 
-    fn insert(&mut self, key: String, peer_eid: String) {
+    fn insert(&mut self, key: String, peer_eid: String) -> bool {
         if !self.peers.contains_key(&key) {
             if self.order.len() >= self.cap
                 && let Some(oldest) = self.order.pop_front()
@@ -259,7 +259,7 @@ impl BoundedDeliveredPeers {
             }
             self.order.push_back(key.clone());
         }
-        self.peers.entry(key).or_default().insert(peer_eid);
+        self.peers.entry(key).or_default().insert(peer_eid)
     }
 
     fn snapshot(&self, key: &str) -> Vec<String> {
@@ -1337,11 +1337,19 @@ impl RegoRoutingEngine {
 
         let mut persist_peer: Option<String> = None;
         let mut persist_quota: Option<u32> = None;
-        let (max_spray, max_audit, audit_entry) = {
+        let is_retained_mode = metadata
+            .slot(&crate::filter::REGO_BUNDLE_DECISION)
+            .is_some_and(|s| {
+                s.aprs_active_alias.is_some()
+                    || s.spray_quota.is_some()
+                    || s.selected_route_action.as_deref() == Some("FORWARD_REPLICATE")
+            });
+        let (max_spray, max_audit, audit_entry, rib_notify) = {
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            let mut newly_delivered = false;
             if !matches!(decision.action.as_str(), "DROP" | "SKIP") {
                 let peer_str = next_hop.to_string();
-                guard
+                newly_delivered = guard
                     .delivered_peers
                     .insert(canonical_id.clone(), peer_str.clone());
                 persist_peer = Some(peer_str);
@@ -1354,6 +1362,11 @@ impl RegoRoutingEngine {
                     persist_quota = Some(local_q);
                 }
             }
+            let rib_notify = if (newly_delivered && is_retained_mode) || persist_quota.is_some() {
+                Some(guard.bump_policy_version().1)
+            } else {
+                None
+            };
             let entry = push_audit_locked(
                 &mut guard,
                 "egress",
@@ -1369,8 +1382,12 @@ impl RegoRoutingEngine {
                 guard.config.max_spray_tracker,
                 guard.config.max_audit_entries,
                 entry,
+                rib_notify,
             )
         };
+        if let Some(notify) = rib_notify {
+            notify.notify_one();
+        }
 
         if let Some(store) = self.current_working_store() {
             let now_ms = now_unix_ms();
@@ -1541,6 +1558,7 @@ pub(crate) fn extract_spray_quota<'a>(bundle: &Bundle, reader: &'a dyn Reader<'a
 pub(crate) fn extract_aprs_active_alias<'a>(
     bundle: &Bundle,
     reader: &'a dyn Reader<'a>,
+    effective_hop_index: Option<usize>,
 ) -> Option<String> {
     let mut block_nums: BTreeSet<u64> = bundle.blocks.keys().copied().collect();
     block_nums.remove(&0);
@@ -1554,8 +1572,9 @@ pub(crate) fn extract_aprs_active_alias<'a>(
             && let Some(bytes) = read_block_bytes(reader, bn)
             && let Ok(mesh) = MeshRoutingData::decode_cbor(&bytes)
             && let Some(traj) = mesh.trajectory_control
-            && let Some(crate::blocks::PathElement::Alias(alias)) =
-                traj.path_elements.get(traj.active_hop_index as usize)
+            && let Some(crate::blocks::PathElement::Alias(alias)) = traj
+                .path_elements
+                .get(effective_hop_index.unwrap_or(traj.active_hop_index as usize))
             && !alias.completed
             && alias.remaining_count > 0
         {

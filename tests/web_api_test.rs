@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
-use dtnpm_mod_rego_routing::{BlacklistEntry, RegoRoutingModule};
+use dtnpm_mod_rego_routing::working_state::now_unix_ms;
+use dtnpm_mod_rego_routing::{AnsrvrGroupSummary, AnsrvrStore, BlacklistEntry, RegoRoutingModule};
 use dtnpm_web_core::TestServerBuilder;
 use serde_json::Value;
 
@@ -138,4 +139,109 @@ async fn web_api_blacklist_policy_and_decisions_lifecycle() {
         .expect("dec body");
     let dec_json: Vec<Value> = serde_json::from_slice(&dec_bytes).expect("dec json");
     assert!(dec_json.is_empty());
+}
+
+#[tokio::test]
+async fn web_api_ansrvr_groups_lifecycle() {
+    let module = Arc::new(RegoRoutingModule::new().expect("create module"));
+    let srv = TestServerBuilder::new()
+        .node_id("dtn://node-a/")
+        .callsign("F4TEST-1")
+        .with_module(module.clone())
+        .build()
+        .await
+        .expect("build test server");
+
+    // 1. Initially empty
+    let empty_res = srv.get("/api/rego_routing/v1/groups").await;
+    assert_eq!(empty_res.status(), StatusCode::OK);
+    let empty_bytes = axum::body::to_bytes(empty_res.into_body(), 1024 * 1024)
+        .await
+        .expect("empty groups body");
+    let empty_groups: Vec<AnsrvrGroupSummary> =
+        serde_json::from_slice(&empty_bytes).expect("empty groups json");
+    assert!(empty_groups.is_empty());
+
+    // 2. Seed two ANSRVR subscriptions in SQLite and sync live engine
+    let store = AnsrvrStore::new(srv.ctx.internal_storage.connection());
+    let now_ms = now_unix_ms();
+    store
+        .join_or_refresh(
+            "ARES",
+            "dtn://peera/chat",
+            "dtn://peera/",
+            now_ms,
+            3_600_000,
+            64,
+            128,
+        )
+        .expect("seed peera");
+    store
+        .join_or_refresh(
+            "ARES",
+            "dtn://peerb/chat",
+            "dtn://peerb/",
+            now_ms,
+            3_600_000,
+            64,
+            128,
+        )
+        .expect("seed peerb");
+    module
+        .engine()
+        .set_group_members(store.active_group_node_map(now_ms).expect("group map"));
+
+    // 3. GET /groups returns ARES with 2 subscribers
+    let list_res = srv.get("/api/rego_routing/v1/groups").await;
+    assert_eq!(list_res.status(), StatusCode::OK);
+    let list_bytes = axum::body::to_bytes(list_res.into_body(), 1024 * 1024)
+        .await
+        .expect("groups body");
+    let groups: Vec<AnsrvrGroupSummary> = serde_json::from_slice(&list_bytes).expect("groups json");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].group_name, "ARES");
+    assert_eq!(groups[0].members.len(), 2);
+
+    // 4. DELETE /groups/ares?member=dtn://peera/chat canonicalizes EID and updates engine
+    let del_req = Request::builder()
+        .method(Method::DELETE)
+        .uri("/api/rego_routing/v1/groups/ares?member=dtn%3A%2F%2Fpeera%2Fchat")
+        .body(Body::empty())
+        .expect("build delete group member req");
+    let del_res = srv.oneshot(del_req).await;
+    assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        module.engine().group_members_snapshot().get("ARES"),
+        Some(&vec!["dtn://peerb/".to_string()])
+    );
+
+    // 5. Repeating DELETE returns 404 Not Found
+    let del_again_req = Request::builder()
+        .method(Method::DELETE)
+        .uri("/api/rego_routing/v1/groups/ares?member=dtn%3A%2F%2Fpeera%2Fchat")
+        .body(Body::empty())
+        .expect("build repeat delete req");
+    let del_again_res = srv.oneshot(del_again_req).await;
+    assert_eq!(del_again_res.status(), StatusCode::NOT_FOUND);
+
+    // 6. Empty member query parameter returns 400 Bad Request
+    let bad_del_req = Request::builder()
+        .method(Method::DELETE)
+        .uri("/api/rego_routing/v1/groups/ARES?member=")
+        .body(Body::empty())
+        .expect("build empty member req");
+    let bad_del_res = srv.oneshot(bad_del_req).await;
+    assert_eq!(bad_del_res.status(), StatusCode::BAD_REQUEST);
+
+    // 7. GET /groups now shows only dtn://peerb/
+    let after_res = srv.get("/api/rego_routing/v1/groups").await;
+    assert_eq!(after_res.status(), StatusCode::OK);
+    let after_bytes = axum::body::to_bytes(after_res.into_body(), 1024 * 1024)
+        .await
+        .expect("after groups body");
+    let after_groups: Vec<AnsrvrGroupSummary> =
+        serde_json::from_slice(&after_bytes).expect("after groups json");
+    assert_eq!(after_groups.len(), 1);
+    assert_eq!(after_groups[0].members.len(), 1);
+    assert_eq!(after_groups[0].members[0].member_node_eid, "dtn://peerb/");
 }

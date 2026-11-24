@@ -48,12 +48,26 @@ export interface DecisionAuditEntry {
   route_key?: string | null;
 }
 
+export interface AnsrvrSubscription {
+  group_name: string;
+  member_eid: string;
+  member_node_eid: string;
+  subscribed_at_ms: number;
+  expires_at_ms: number;
+}
+
+export interface AnsrvrGroupSummary {
+  group_name: string;
+  members: AnsrvrSubscription[];
+}
+
 const API_BASE = '/api/rego_routing/v1';
 
 export function RegoRoutingTab() {
   const [blacklist, setBlacklist] = useState<BlacklistEntry[]>([]);
   const [policyStatus, setPolicyStatus] = useState<PolicyStatusResponse | null>(null);
   const [decisions, setDecisions] = useState<DecisionAuditEntry[]>([]);
+  const [groups, setGroups] = useState<AnsrvrGroupSummary[]>([]);
 
   const [newPattern, setNewPattern] = useState('');
   const [newReason, setNewReason] = useState('');
@@ -70,10 +84,11 @@ export function RegoRoutingTab() {
 
   const loadAll = async () => {
     try {
-      const [blRes, polRes, decRes] = await Promise.all([
+      const [blRes, polRes, decRes, grpRes] = await Promise.all([
         fetch(`${API_BASE}/blacklist`),
         fetch(`${API_BASE}/policy`),
         fetch(`${API_BASE}/decisions`),
+        fetch(`${API_BASE}/groups`).catch(() => null),
       ]);
       if (!blRes.ok) throw new Error(`Blacklist HTTP ${blRes.status}`);
       if (!polRes.ok) throw new Error(`Policy HTTP ${polRes.status}`);
@@ -82,6 +97,7 @@ export function RegoRoutingTab() {
       const blData: BlacklistEntry[] = await blRes.json();
       const polData: PolicyStatusResponse = await polRes.json();
       const decData: DecisionAuditEntry[] = await decRes.json();
+      const grpData: AnsrvrGroupSummary[] = grpRes && grpRes.ok ? await grpRes.json() : [];
 
       setBlacklist(blData);
       setPolicyStatus(polData);
@@ -91,6 +107,7 @@ export function RegoRoutingTab() {
       setCustomEgress(polData.config.custom_egress_rego ?? polData.sources.egress);
       setCustomRouting(polData.config.custom_routing_rego ?? polData.sources.routing);
       setDecisions(decData);
+      setGroups(grpData);
     } catch (e) {
       setError(String(e));
     }
@@ -220,6 +237,31 @@ export function RegoRoutingTab() {
     }
   };
 
+  const handleRemoveGroupMember = async (groupName: string, memberNodeEid: string) => {
+    if (!window.confirm(`Remove ${memberNodeEid} from group ${groupName}?`)) {
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setStatusMsg(null);
+    try {
+      const res = await fetch(
+        `${API_BASE}/groups/${encodeURIComponent(groupName)}?member=${encodeURIComponent(memberNodeEid)}`,
+        { method: 'DELETE' },
+      );
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || `HTTP ${res.status}`);
+      }
+      setStatusMsg(`Removed ${memberNodeEid} from group ${groupName}.`);
+      await loadAll();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div class="max-w-6xl mx-auto p-4 space-y-6">
       <header class="border-b pb-4 dark:border-slate-700 flex flex-wrap justify-between items-center gap-3">
@@ -238,6 +280,9 @@ export function RegoRoutingTab() {
             </span>
             <span class="px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
               TREB Block: {policyStatus.config.treb_block_type}
+            </span>
+            <span class="px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+              TREB Recording: {policyStatus.config.record_treb ? 'On' : 'Off'}
             </span>
           </div>
         )}
@@ -348,6 +393,97 @@ export function RegoRoutingTab() {
             </tbody>
           </table>
         </div>
+      </section>
+
+      {/* ANSRVR Groups & Subscriptions */}
+      <section class="bg-slate-50 dark:bg-slate-800/40 p-4 rounded-xl border border-slate-200 dark:border-slate-700 space-y-4">
+        <div class="flex flex-wrap justify-between items-center gap-2">
+          <div>
+            <h2 class="text-lg font-semibold text-slate-800 dark:text-slate-100">
+              ANSRVR Groups & Subscriptions ({groups.length})
+            </h2>
+            <p class="text-xs text-slate-500">
+              Managed via bundles to{' '}
+              <span class="font-mono">
+                {policyStatus?.config.local_eid ?? 'dtn://<node>/'}ansrvr
+              </span>{' '}
+              (<span class="font-mono">J &lt;GROUP&gt;</span>,{' '}
+              <span class="font-mono">U &lt;GROUP&gt;</span>,{' '}
+              <span class="font-mono">CQ &lt;GROUP&gt; &lt;MSG&gt;</span>)
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={loadAll}
+            class="px-3 py-1 text-xs rounded-lg border border-slate-300 dark:border-slate-600 disabled:opacity-50"
+          >
+            Refresh
+          </button>
+        </div>
+
+        {groups.length === 0 ? (
+          <p class="text-sm text-slate-500 italic">
+            No active ANSRVR group subscriptions. Send <span class="font-mono">J ARES</span> to{' '}
+            <span class="font-mono">
+              {policyStatus?.config.local_eid ?? 'dtn://<node>/'}ansrvr
+            </span>{' '}
+            to subscribe, then route with <span class="font-mono">ARES2-2</span>.
+          </p>
+        ) : (
+          <div class="space-y-4">
+            {groups.map((grp) => (
+              <div
+                key={grp.group_name}
+                class="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900/50 p-3 space-y-2"
+              >
+                <div class="flex items-center justify-between">
+                  <span class="font-mono text-sm font-bold text-indigo-700 dark:text-indigo-300">
+                    {grp.group_name}
+                  </span>
+                  <span class="px-2 py-0.5 rounded-full text-xs bg-indigo-100 text-indigo-800 dark:bg-indigo-900/50 dark:text-indigo-200">
+                    {grp.members.length} subscriber{grp.members.length === 1 ? '' : 's'}
+                  </span>
+                </div>
+                <div class="overflow-x-auto">
+                  <table class="min-w-full text-xs text-left">
+                    <thead class="uppercase text-slate-500 border-b dark:border-slate-700">
+                      <tr>
+                        <th class="py-1.5 pr-4">Reply EID</th>
+                        <th class="py-1.5 pr-4">Node EID</th>
+                        <th class="py-1.5 pr-4">Expires (UTC)</th>
+                        <th class="py-1.5 text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody class="divide-y dark:divide-slate-700">
+                      {grp.members.map((m) => (
+                        <tr key={`${grp.group_name}:${m.member_node_eid}`}>
+                          <td class="py-1.5 pr-4 font-mono">{m.member_eid}</td>
+                          <td class="py-1.5 pr-4 font-mono">{m.member_node_eid}</td>
+                          <td class="py-1.5 pr-4 font-mono">
+                            {new Date(m.expires_at_ms).toISOString()}
+                          </td>
+                          <td class="py-1.5 text-right">
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                handleRemoveGroupMember(grp.group_name, m.member_node_eid)
+                              }
+                              class="text-xs text-rose-600 hover:underline disabled:opacity-50"
+                            >
+                              Remove
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </section>
 
       {/* Policy Profile & Editor */}

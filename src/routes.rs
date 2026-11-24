@@ -428,10 +428,13 @@ pub async fn list_groups(
 ) -> Result<Json<Vec<AnsrvrGroupSummary>>, ApiErr> {
     let store = AnsrvrStore::new(state.ctx.internal_storage.connection());
     let now_ms = now_unix_ms();
-    let _ = store.prune_expired(now_ms);
-    let groups = store
-        .list_groups(now_ms)
-        .map_err(|e| err_response(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let groups = tokio::task::spawn_blocking(move || {
+        let _ = store.prune_expired(now_ms);
+        store.list_groups(now_ms)
+    })
+    .await
+    .map_err(|e| err_response(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    .map_err(|e| err_response(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(groups))
 }
 
@@ -461,20 +464,27 @@ pub async fn delete_group_member(
         .unwrap_or_else(|| member_raw.to_string());
 
     let store = AnsrvrStore::new(state.ctx.internal_storage.connection());
-    let removed = store
-        .remove_member(&group_key, &member_node_eid)
-        .map_err(|e| err_response(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let now_ms = now_unix_ms();
+    let (removed, updated) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let removed = store.remove_member(&group_key, &member_node_eid)?;
+        if !removed {
+            return Ok((false, None));
+        }
+        let map = store.active_group_node_map(now_ms)?;
+        Ok((true, Some(map)))
+    })
+    .await
+    .map_err(|e| err_response(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    .map_err(|e| err_response(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
     if !removed {
         return Err(err_response(
             StatusCode::NOT_FOUND,
             "Group subscription not found",
         ));
     }
-
-    let now_ms = now_unix_ms();
-    let updated = store
-        .active_group_node_map(now_ms)
-        .map_err(|e| err_response(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    state.engine.set_group_members(updated);
+    if let Some(map) = updated {
+        state.engine.set_group_members(map);
+    }
     Ok(StatusCode::NO_CONTENT)
 }

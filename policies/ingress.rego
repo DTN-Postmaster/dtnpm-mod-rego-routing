@@ -65,6 +65,14 @@ hop_count_mutations := [
 	hcb := helpers.get_hop_count_block(input.bundle)
 } else := []
 
+should_record_treb if {
+	helpers.has_treb_block(input.bundle, input.node)
+}
+
+should_record_treb if {
+	object.get(input.node, "record_treb", false) == true
+}
+
 treb_mutations := [
 	{
 		"block_type": helpers.treb_block_type(input.node),
@@ -76,19 +84,7 @@ treb_mutations := [
 		},
 	},
 ] if {
-	helpers.has_treb_block(input.bundle, input.node)
-} else := [
-	{
-		"block_type": helpers.treb_block_type(input.node),
-		"operation": "APPEND_TREB_HOP",
-		"field": "hops",
-		"value": {
-			"node_eid": input.node.local_eid,
-			"arrival_time_ms": input.current_dtn_time_ms,
-		},
-	},
-] if {
-	object.get(input.node, "record_treb", false) == true
+	should_record_treb
 } else := []
 
 # 0. Blacklist filter: silent drop without generating any status report (anti-amplification).
@@ -190,8 +186,7 @@ aprs_can_service_alias if {
 	helpers.has_aprs_trajectory(input.bundle)
 	traj := helpers.get_trajectory_payload(input.bundle)
 	hop := helpers.get_active_hop(traj)
-	helpers.is_alias_hop(hop)
-	hop.remaining_count > 0
+	helpers.is_valid_nn_alias_hop(hop)
 	helpers.is_alias_supported(hop.scope_name, input.node)
 }
 

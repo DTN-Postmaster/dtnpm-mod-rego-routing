@@ -88,12 +88,21 @@ impl Classifier for RegoIngressClassifier {
             .as_deref()
             .and_then(resolve_next_hop_eid)
             .map(|e| e.to_string());
-        let aprs_active_alias = if decision
+        let strict_next_hop_idx = decision
             .mutations
             .iter()
-            .any(|m| m.operation == "MUTATE_APRS_ALIAS")
-        {
-            extract_aprs_active_alias(ctx.bundle(), ctx.reader())
+            .filter(|m| m.operation == "MUTATE_APRS_STRICT")
+            .filter_map(|m| {
+                m.value
+                    .as_ref()
+                    .and_then(|v| v.get("hop_index"))
+                    .and_then(|v| v.as_u64())
+                    .and_then(|u| usize::try_from(u).ok())
+                    .map(|idx| idx.saturating_add(1))
+            })
+            .max();
+        let aprs_active_alias = if aprs_strict_next_hop.is_none() {
+            extract_aprs_active_alias(ctx.bundle(), ctx.reader(), strict_next_hop_idx)
         } else {
             None
         };
@@ -190,8 +199,41 @@ impl Rewriter for RegoEgressRewriter {
             return;
         }
 
+        let staged_has_active_alias = staged
+            .as_ref()
+            .and_then(|s| s.aprs_active_alias.as_ref())
+            .is_some();
         let mut all_mutations = staged.map(|s| s.ingress_mutations).unwrap_or_default();
         all_mutations.extend(egress_decision.mutations);
+
+        if staged_has_active_alias
+            && egress_decision.action != "FORWARD_DIRECT"
+            && !all_mutations.iter().any(|m| {
+                matches!(
+                    m.operation.as_str(),
+                    "MUTATE_APRS_ALIAS" | "MUTATE_APRS_STRICT"
+                )
+            })
+        {
+            let cfg = self.engine.config();
+            let actor_id = cfg
+                .callsign
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or(cfg.local_eid);
+            all_mutations.push(PolicyMutation {
+                block_type: BLOCK_TYPE_MESH_ROUTING,
+                operation: "MUTATE_APRS_ALIAS".to_string(),
+                field: Some("trajectory_control".to_string()),
+                value: Some(serde_json::Value::String(actor_id)),
+                local_quota: None,
+                local_phase: None,
+                transmitted_quota: None,
+                transmitted_phase: None,
+            });
+        }
 
         if all_mutations.is_empty() {
             return;

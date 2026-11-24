@@ -23,7 +23,7 @@ use hardy_bpv7::creation_timestamp::CreationTimestamp;
 use hardy_bpv7::eid::Eid;
 use hardy_bpv7::parse::parse;
 use hardy_bpv7::status_report::ReasonCode;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tracing::{debug, info, warn};
@@ -49,6 +49,7 @@ const MIN_TTL_SECS: u64 = 60;
 const MAX_TTL_SECS: u64 = 30 * 86_400;
 const MAX_GROUP_NAME_LEN: usize = 32;
 const MAX_RATE_LIMIT_ENTRIES: usize = 4096;
+const MAX_LIST_REPLY_BYTES: usize = 1024;
 
 /// Runtime configuration for [`AnsrvrService`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,17 +255,73 @@ impl AnsrvrStore {
         max_members_per_group: usize,
     ) -> anyhow::Result<bool> {
         let expires_at_ms = now_ms.saturating_add(ttl_ms.max(1_000));
-        let guard = self
+        let mut guard = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("ANSRVR database lock poisoned"))?;
+        Self::join_or_refresh_conn(
+            &mut guard,
+            group_name,
+            member_eid,
+            member_node_eid,
+            now_ms,
+            expires_at_ms,
+            max_groups,
+            max_members_per_group,
+        )
+    }
 
-        guard.execute(
+    /// Inserts or refreshes a subscription and returns `(inserted, active_group_node_map)`
+    /// in a single SQLite lock acquisition and transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn join_or_refresh_and_snapshot(
+        &self,
+        group_name: &str,
+        member_eid: &str,
+        member_node_eid: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+        max_groups: usize,
+        max_members_per_group: usize,
+    ) -> anyhow::Result<(bool, HashMap<String, Vec<String>>)> {
+        let expires_at_ms = now_ms.saturating_add(ttl_ms.max(1_000));
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ANSRVR database lock poisoned"))?;
+        let inserted = Self::join_or_refresh_conn(
+            &mut guard,
+            group_name,
+            member_eid,
+            member_node_eid,
+            now_ms,
+            expires_at_ms,
+            max_groups,
+            max_members_per_group,
+        )?;
+        let map = Self::active_group_node_map_conn(&guard, now_ms)?;
+        Ok((inserted, map))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn join_or_refresh_conn(
+        conn: &mut Connection,
+        group_name: &str,
+        member_eid: &str,
+        member_node_eid: &str,
+        now_ms: i64,
+        expires_at_ms: i64,
+        max_groups: usize,
+        max_members_per_group: usize,
+    ) -> anyhow::Result<bool> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        tx.execute(
             "DELETE FROM ansrvr_subscriptions WHERE expires_at_ms <= ?1",
             params![now_ms],
         )?;
 
-        let existing: Option<i64> = guard
+        let existing: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM ansrvr_subscriptions WHERE group_name = ?1 AND member_node_eid = ?2",
                 params![group_name, member_node_eid],
@@ -273,7 +330,7 @@ impl AnsrvrStore {
             .optional()?;
 
         if existing.is_none() {
-            let group_exists: bool = guard
+            let group_exists: bool = tx
                 .query_row(
                     "SELECT 1 FROM ansrvr_subscriptions WHERE group_name = ?1 LIMIT 1",
                     params![group_name],
@@ -283,7 +340,7 @@ impl AnsrvrStore {
                 .unwrap_or(false);
 
             if !group_exists {
-                let group_count: i64 = guard.query_row(
+                let group_count: i64 = tx.query_row(
                     "SELECT COUNT(DISTINCT group_name) FROM ansrvr_subscriptions",
                     [],
                     |row| row.get(0),
@@ -293,7 +350,7 @@ impl AnsrvrStore {
                 }
             }
 
-            let member_count: i64 = guard.query_row(
+            let member_count: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM ansrvr_subscriptions WHERE group_name = ?1",
                 params![group_name],
                 |row| row.get(0),
@@ -305,7 +362,7 @@ impl AnsrvrStore {
             }
         }
 
-        guard.execute(
+        tx.execute(
             "INSERT INTO ansrvr_subscriptions
              (group_name, member_eid, member_node_eid, subscribed_at_ms, expires_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -320,6 +377,7 @@ impl AnsrvrStore {
                 expires_at_ms
             ],
         )?;
+        tx.commit()?;
 
         Ok(existing.is_none())
     }
@@ -331,19 +389,34 @@ impl AnsrvrStore {
         member_node_eid: &str,
         now_ms: i64,
     ) -> anyhow::Result<bool> {
-        let guard = self
+        let (removed, _) = self.unjoin_and_snapshot(group_name, member_node_eid, now_ms)?;
+        Ok(removed)
+    }
+
+    /// Removes `member_node_eid` from `group_name` and returns `(removed, active_group_node_map)`
+    /// in a single SQLite lock acquisition.
+    pub fn unjoin_and_snapshot(
+        &self,
+        group_name: &str,
+        member_node_eid: &str,
+        now_ms: i64,
+    ) -> anyhow::Result<(bool, HashMap<String, Vec<String>>)> {
+        let mut guard = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("ANSRVR database lock poisoned"))?;
-        guard.execute(
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "DELETE FROM ansrvr_subscriptions WHERE expires_at_ms <= ?1",
             params![now_ms],
         )?;
-        let deleted = guard.execute(
+        let deleted = tx.execute(
             "DELETE FROM ansrvr_subscriptions WHERE group_name = ?1 AND member_node_eid = ?2",
             params![group_name, member_node_eid],
         )?;
-        Ok(deleted > 0)
+        tx.commit()?;
+        let map = Self::active_group_node_map_conn(&guard, now_ms)?;
+        Ok((deleted > 0, map))
     }
 
     /// Removes `member_node_eid` from `group_name` regardless of current timestamp (admin API).
@@ -365,21 +438,17 @@ impl AnsrvrStore {
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("ANSRVR database lock poisoned"))?;
-        let mut stmt = guard.prepare(
+        Self::list_groups_conn(&guard, now_ms)
+    }
+
+    fn list_groups_conn(conn: &Connection, now_ms: i64) -> anyhow::Result<Vec<AnsrvrGroupSummary>> {
+        let mut stmt = conn.prepare(
             "SELECT group_name, member_eid, member_node_eid, subscribed_at_ms, expires_at_ms
              FROM ansrvr_subscriptions
              WHERE expires_at_ms > ?1
              ORDER BY group_name ASC, member_node_eid ASC",
         )?;
-        let rows = stmt.query_map(params![now_ms], |row| {
-            Ok(AnsrvrSubscription {
-                group_name: row.get(0)?,
-                member_eid: row.get(1)?,
-                member_node_eid: row.get(2)?,
-                subscribed_at_ms: row.get(3)?,
-                expires_at_ms: row.get(4)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![now_ms], row_to_subscription)?;
 
         let mut grouped: BTreeMap<String, Vec<AnsrvrSubscription>> = BTreeMap::new();
         for r in rows {
@@ -411,15 +480,7 @@ impl AnsrvrStore {
              WHERE group_name = ?1 AND expires_at_ms > ?2
              ORDER BY member_node_eid ASC",
         )?;
-        let rows = stmt.query_map(params![group_name, now_ms], |row| {
-            Ok(AnsrvrSubscription {
-                group_name: row.get(0)?,
-                member_eid: row.get(1)?,
-                member_node_eid: row.get(2)?,
-                subscribed_at_ms: row.get(3)?,
-                expires_at_ms: row.get(4)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![group_name, now_ms], row_to_subscription)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -432,7 +493,18 @@ impl AnsrvrStore {
         &self,
         now_ms: i64,
     ) -> anyhow::Result<HashMap<String, Vec<String>>> {
-        let summaries = self.list_groups(now_ms)?;
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ANSRVR database lock poisoned"))?;
+        Self::active_group_node_map_conn(&guard, now_ms)
+    }
+
+    fn active_group_node_map_conn(
+        conn: &Connection,
+        now_ms: i64,
+    ) -> anyhow::Result<HashMap<String, Vec<String>>> {
+        let summaries = Self::list_groups_conn(conn, now_ms)?;
         let mut map = HashMap::with_capacity(summaries.len());
         for summary in summaries {
             let members = summary
@@ -444,6 +516,16 @@ impl AnsrvrStore {
         }
         Ok(map)
     }
+}
+
+fn row_to_subscription(row: &rusqlite::Row<'_>) -> rusqlite::Result<AnsrvrSubscription> {
+    Ok(AnsrvrSubscription {
+        group_name: row.get(0)?,
+        member_eid: row.get(1)?,
+        member_node_eid: row.get(2)?,
+        subscribed_at_ms: row.get(3)?,
+        expires_at_ms: row.get(4)?,
+    })
 }
 
 /// Built-in DTN BPv7 ANSRVR service (`dtn://<node>/ansrvr`).
@@ -495,23 +577,31 @@ impl AnsrvrService {
         Ok(())
     }
 
+    /// Runs the 60-second expiry pruner loop until `cancel` is triggered.
+    pub async fn run_expiry_pruner(&self, cancel: CancellationToken) {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = interval.tick() => {
+                    let svc = self.clone();
+                    match tokio::task::spawn_blocking(move || svc.sync_engine()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => warn!("ANSRVR expiry pruner sync failed: {err}"),
+                        Err(err) => warn!("ANSRVR expiry pruner task panicked: {err}"),
+                    }
+                }
+            }
+        }
+    }
+
     /// Spawns a background task that prunes expired subscriptions every 60 seconds.
     #[must_use]
     pub fn spawn_expiry_pruner(&self, cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
         let svc = self.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = interval.tick() => {
-                        if let Err(err) = svc.sync_engine() {
-                            warn!("ANSRVR expiry pruner sync failed: {err}");
-                        }
-                    }
-                }
-            }
+            svc.run_expiry_pruner(cancel).await;
         })
     }
 
@@ -533,7 +623,15 @@ impl AnsrvrService {
             }
         }
         if guard.len() >= MAX_RATE_LIMIT_ENTRIES {
-            guard.clear();
+            guard.retain(|_, ts| now_ms.saturating_sub(*ts) < limit_ms);
+            if guard.len() >= MAX_RATE_LIMIT_ENTRIES
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, ts)| **ts)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
         }
         guard.insert(sender_node_eid.to_string(), now_ms);
         Ok(())
@@ -581,6 +679,70 @@ impl AnsrvrService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_join_or_keepalive(
+        &self,
+        source_eid: &Eid,
+        sender_node_eid: &str,
+        raw_group: &str,
+        reserved: &[String],
+        now_ms: i64,
+        ttl_ms: i64,
+        is_keepalive: bool,
+    ) {
+        let group = match validate_group_name(raw_group, reserved) {
+            Ok(g) => g,
+            Err(err) => {
+                self.send_text_bundle(source_eid, format!("ERR: {err}"))
+                    .await;
+                return;
+            }
+        };
+        let store = self.store.clone();
+        let group_clone = group.clone();
+        let member_eid = source_eid.to_string();
+        let member_node = sender_node_eid.to_string();
+        let max_groups = self.config.max_groups;
+        let max_members = self.config.max_members_per_group;
+        let res = tokio::task::spawn_blocking(move || {
+            store.join_or_refresh_and_snapshot(
+                &group_clone,
+                &member_eid,
+                &member_node,
+                now_ms,
+                ttl_ms,
+                max_groups,
+                max_members,
+            )
+        })
+        .await;
+        match res {
+            Ok(Ok((inserted, map))) => {
+                self.engine.set_group_members(map);
+                let verb = if is_keepalive {
+                    "Keepalive"
+                } else if inserted {
+                    "Joined"
+                } else {
+                    "Refreshed"
+                };
+                let ttl_display = format_ttl(self.config.default_ttl_secs);
+                self.send_text_bundle(
+                    source_eid,
+                    format!("OK: {verb} {group} (TTL {ttl_display})"),
+                )
+                .await;
+            }
+            Ok(Err(err)) => {
+                self.send_text_bundle(source_eid, format!("ERR: {err}"))
+                    .await;
+            }
+            Err(err) => {
+                warn!("ANSRVR join/keepalive task failed: {err}");
+            }
+        }
+    }
+
     async fn handle_command(&self, source_eid: &Eid, sender_node_eid: &str, payload_text: &str) {
         let cmd = match parse_ansrvr_command(payload_text) {
             Ok(c) => c,
@@ -602,76 +764,28 @@ impl AnsrvrService {
                 self.send_text_bundle(source_eid, help.to_string()).await;
             }
             AnsrvrCommand::Join(raw_group) => {
-                let group = match validate_group_name(&raw_group, &reserved) {
-                    Ok(g) => g,
-                    Err(err) => {
-                        self.send_text_bundle(source_eid, format!("ERR: {err}"))
-                            .await;
-                        return;
-                    }
-                };
-                let res = self.store.join_or_refresh(
-                    &group,
-                    &source_eid.to_string(),
+                self.handle_join_or_keepalive(
+                    source_eid,
                     sender_node_eid,
+                    &raw_group,
+                    &reserved,
                     now_ms,
                     ttl_ms,
-                    self.config.max_groups,
-                    self.config.max_members_per_group,
-                );
-                match res {
-                    Ok(inserted) => {
-                        if let Err(err) = self.sync_engine() {
-                            warn!("ANSRVR sync_engine failed after JOIN: {err}");
-                        }
-                        let verb = if inserted { "Joined" } else { "Refreshed" };
-                        let ttl_h = self.config.default_ttl_secs / 3600;
-                        self.send_text_bundle(
-                            source_eid,
-                            format!("OK: {verb} {group} (TTL {ttl_h}h)"),
-                        )
-                        .await;
-                    }
-                    Err(err) => {
-                        self.send_text_bundle(source_eid, format!("ERR: {err}"))
-                            .await;
-                    }
-                }
+                    false,
+                )
+                .await;
             }
             AnsrvrCommand::Keepalive(raw_group) => {
-                let group = match validate_group_name(&raw_group, &reserved) {
-                    Ok(g) => g,
-                    Err(err) => {
-                        self.send_text_bundle(source_eid, format!("ERR: {err}"))
-                            .await;
-                        return;
-                    }
-                };
-                match self.store.join_or_refresh(
-                    &group,
-                    &source_eid.to_string(),
+                self.handle_join_or_keepalive(
+                    source_eid,
                     sender_node_eid,
+                    &raw_group,
+                    &reserved,
                     now_ms,
                     ttl_ms,
-                    self.config.max_groups,
-                    self.config.max_members_per_group,
-                ) {
-                    Ok(_) => {
-                        if let Err(err) = self.sync_engine() {
-                            warn!("ANSRVR sync_engine failed after KEEPALIVE: {err}");
-                        }
-                        let ttl_h = self.config.default_ttl_secs / 3600;
-                        self.send_text_bundle(
-                            source_eid,
-                            format!("OK: Keepalive {group} (TTL {ttl_h}h)"),
-                        )
-                        .await;
-                    }
-                    Err(err) => {
-                        self.send_text_bundle(source_eid, format!("ERR: {err}"))
-                            .await;
-                    }
-                }
+                    true,
+                )
+                .await;
             }
             AnsrvrCommand::Unjoin(raw_group) => {
                 let group = match validate_group_name(&raw_group, &reserved) {
@@ -682,46 +796,58 @@ impl AnsrvrService {
                         return;
                     }
                 };
-                match self.store.unjoin(&group, sender_node_eid, now_ms) {
-                    Ok(true) => {
-                        if let Err(err) = self.sync_engine() {
-                            warn!("ANSRVR sync_engine failed after UNJOIN: {err}");
-                        }
+                let store = self.store.clone();
+                let group_clone = group.clone();
+                let member_node = sender_node_eid.to_string();
+                let res = tokio::task::spawn_blocking(move || {
+                    store.unjoin_and_snapshot(&group_clone, &member_node, now_ms)
+                })
+                .await;
+                match res {
+                    Ok(Ok((true, map))) => {
+                        self.engine.set_group_members(map);
                         self.send_text_bundle(source_eid, format!("OK: Left {group}"))
                             .await;
                     }
-                    Ok(false) => {
+                    Ok(Ok((false, _))) => {
                         self.send_text_bundle(source_eid, format!("OK: Not subscribed to {group}"))
                             .await;
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         self.send_text_bundle(source_eid, format!("ERR: {err}"))
                             .await;
                     }
+                    Err(err) => warn!("ANSRVR unjoin task failed: {err}"),
                 }
             }
             AnsrvrCommand::List(None) => {
-                let _ = self.store.prune_expired(now_ms);
-                match self.store.list_groups(now_ms) {
-                    Ok(groups) if groups.is_empty() => {
+                let store = self.store.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let _ = store.prune_expired(now_ms);
+                    store.list_groups(now_ms)
+                })
+                .await;
+                match res {
+                    Ok(Ok(groups)) if groups.is_empty() => {
                         self.send_text_bundle(source_eid, "GROUPS: (none)".to_string())
                             .await;
                     }
-                    Ok(groups) => {
+                    Ok(Ok(groups)) => {
                         let summary: Vec<String> = groups
                             .into_iter()
                             .map(|g| format!("{}({})", g.group_name, g.members.len()))
                             .collect();
                         self.send_text_bundle(
                             source_eid,
-                            format!("GROUPS: {}", summary.join(", ")),
+                            format_bounded_list("GROUPS: ", &summary, MAX_LIST_REPLY_BYTES),
                         )
                         .await;
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         self.send_text_bundle(source_eid, format!("ERR: {err}"))
                             .await;
                     }
+                    Err(err) => warn!("ANSRVR list_groups task failed: {err}"),
                 }
             }
             AnsrvrCommand::List(Some(raw_group)) => {
@@ -733,24 +859,32 @@ impl AnsrvrService {
                         return;
                     }
                 };
-                let _ = self.store.prune_expired(now_ms);
-                match self.store.list_group_members(&group, now_ms) {
-                    Ok(members) if members.is_empty() => {
+                let store = self.store.clone();
+                let group_clone = group.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let _ = store.prune_expired(now_ms);
+                    store.list_group_members(&group_clone, now_ms)
+                })
+                .await;
+                match res {
+                    Ok(Ok(members)) if members.is_empty() => {
                         self.send_text_bundle(source_eid, format!("GROUP {group}: (empty)"))
                             .await;
                     }
-                    Ok(members) => {
+                    Ok(Ok(members)) => {
                         let list: Vec<String> = members.into_iter().map(|m| m.member_eid).collect();
+                        let prefix = format!("GROUP {group}: ");
                         self.send_text_bundle(
                             source_eid,
-                            format!("GROUP {group}: {}", list.join(", ")),
+                            format_bounded_list(&prefix, &list, MAX_LIST_REPLY_BYTES),
                         )
                         .await;
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         self.send_text_bundle(source_eid, format!("ERR: {err}"))
                             .await;
                     }
+                    Err(err) => warn!("ANSRVR list_group_members task failed: {err}"),
                 }
             }
             AnsrvrCommand::Cq {
@@ -773,12 +907,22 @@ impl AnsrvrService {
                     .await;
                     return;
                 }
-                let _ = self.store.prune_expired(now_ms);
-                let members = match self.store.list_group_members(&group, now_ms) {
-                    Ok(m) => m,
-                    Err(err) => {
+                let store = self.store.clone();
+                let group_clone = group.clone();
+                let members_res = tokio::task::spawn_blocking(move || {
+                    let _ = store.prune_expired(now_ms);
+                    store.list_group_members(&group_clone, now_ms)
+                })
+                .await;
+                let members = match members_res {
+                    Ok(Ok(m)) => m,
+                    Ok(Err(err)) => {
                         self.send_text_bundle(source_eid, format!("ERR: {err}"))
                             .await;
+                        return;
+                    }
+                    Err(err) => {
+                        warn!("ANSRVR CQ list_group_members task failed: {err}");
                         return;
                     }
                 };
@@ -802,6 +946,44 @@ impl AnsrvrService {
             }
         }
     }
+}
+
+fn format_ttl(secs: u64) -> String {
+    if secs >= 3600 {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h{m}m")
+        }
+    } else if secs >= 60 {
+        let m = secs / 60;
+        let s = secs % 60;
+        if s == 0 {
+            format!("{m}m")
+        } else {
+            format!("{m}m{s}s")
+        }
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn format_bounded_list(prefix: &str, items: &[String], max_bytes: usize) -> String {
+    let mut out = String::from(prefix);
+    for (idx, item) in items.iter().enumerate() {
+        let sep = if idx == 0 { "" } else { ", " };
+        let remaining = items.len().saturating_sub(idx);
+        let suffix_reserve = if remaining > 1 { 24 } else { 0 };
+        if idx > 0 && out.len() + sep.len() + item.len() + suffix_reserve > max_bytes {
+            out.push_str(&format!(", ... (+{remaining} more)"));
+            return out;
+        }
+        out.push_str(sep);
+        out.push_str(item);
+    }
+    out
 }
 
 #[async_trait]
@@ -1052,5 +1234,50 @@ mod tests {
         let groups_after = store.list_groups(t0 + 70_000).unwrap();
         assert_eq!(groups_after.len(), 1);
         assert_eq!(groups_after[0].group_name, "EMCOMM");
+    }
+
+    #[test]
+    fn format_ttl_and_bounded_list_and_rate_limit_eviction() {
+        assert_eq!(format_ttl(45), "45s");
+        assert_eq!(format_ttl(90), "1m30s");
+        assert_eq!(format_ttl(1800), "30m");
+        assert_eq!(format_ttl(3600), "1h");
+        assert_eq!(format_ttl(5400), "1h30m");
+        assert_eq!(format_ttl(86_400), "24h");
+
+        let items: Vec<String> = (0..10).map(|i| format!("dtn://node-{i}/chat")).collect();
+        let bounded = format_bounded_list("GROUP ARES: ", &items, 80);
+        assert!(bounded.len() <= 96);
+        assert!(bounded.contains("... (+"));
+
+        let store = test_store();
+        let engine = Arc::new(RegoRoutingEngine::new(Default::default()).unwrap());
+        let keystore = Arc::new(DirectionalKeyStore::empty());
+        let svc = AnsrvrService::new(
+            AnsrvrConfig {
+                cq_rate_limit_secs: 60,
+                ..Default::default()
+            },
+            store,
+            engine,
+            keystore,
+        );
+        // Fill rate-limit map to capacity with active entries and ensure recent sender is NOT wiped.
+        let now_ms = 1_000_000;
+        for i in 0..MAX_RATE_LIMIT_ENTRIES {
+            assert!(
+                svc.check_cq_rate_limit(
+                    &format!("dtn://n{i}/"),
+                    now_ms + i64::try_from(i).unwrap()
+                )
+                .is_ok()
+            );
+        }
+        let newest = format!("dtn://n{}/", MAX_RATE_LIMIT_ENTRIES - 1);
+        assert!(
+            svc.check_cq_rate_limit("dtn://attacker/", now_ms + 5_000)
+                .is_ok()
+        );
+        assert!(svc.check_cq_rate_limit(&newest, now_ms + 5_001).is_err());
     }
 }

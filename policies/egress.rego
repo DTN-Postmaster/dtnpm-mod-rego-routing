@@ -11,6 +11,14 @@ default decision := {
 	"mutations": [],
 }
 
+should_record_treb if {
+	helpers.has_treb_block(input.bundle, input.node)
+}
+
+should_record_treb if {
+	object.get(input.node, "record_treb", false) == true
+}
+
 treb_departure_mutations := [
 	{
 		"block_type": helpers.treb_block_type(input.node),
@@ -23,20 +31,7 @@ treb_departure_mutations := [
 		},
 	},
 ] if {
-	helpers.has_treb_block(input.bundle, input.node)
-} else := [
-	{
-		"block_type": helpers.treb_block_type(input.node),
-		"operation": "APPEND_TREB_DEPARTURE",
-		"field": "hops",
-		"value": {
-			"node_eid": input.node.local_eid,
-			"departure_time_ms": input.current_dtn_time_ms,
-			"cla_info": object.get(input.contact, "cla_type", "bpa"),
-		},
-	},
-] if {
-	object.get(input.node, "record_treb", false) == true
+	should_record_treb
 } else := []
 
 peer_is_destination if {

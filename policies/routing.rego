@@ -115,7 +115,8 @@ eligible_snw_peers := [peer |
 #   1. Unregistered local-node destination -> WAIT (do not leak outward).
 #   2. Direct destination peer connected -> FORWARD (retain: false).
 #   3. APRS strict next-hop connected -> FORWARD (retain: false).
-#   4. APRS CLA/band alias active -> FORWARD over matching CLA (retain: true), else WAIT.
+#   4a. APRS CLA/band alias active -> FORWARD over matching CLA (retain: true).
+#   4b. APRS ANSRVR group alias active -> FORWARD to subscribed peer (retain: true), else WAIT.
 #   5. Spray-and-Wait (L > 1) -> FORWARD_REPLICATE (retain: true).
 #   6. Spray-and-Wait Wait phase (L <= 1 or all peers delivered) -> WAIT.
 #   7. Plain bundle -> FALLBACK to DefaultRib static routes / Default-to-Wait.

@@ -357,6 +357,35 @@ is_trapped_alias(alias_name, node) if {
 	lower(a) == lower(alias_name)
 }
 
+# New n-N Paradigm validation: 1 <= remaining_count <= max_count <= 7.
+is_valid_nn_alias_hop(hop) if {
+	is_alias_hop(hop)
+	max_c := object.get(hop, "max_count", 0)
+	rem_c := object.get(hop, "remaining_count", 0)
+	max_c >= 1
+	max_c <= 7
+	rem_c >= 1
+	rem_c <= max_c
+}
+
+# Traps configured aliases (e.g., "WIDE" or specific n-level "WIDE3" for WIDE3-3)
+# as well as invalid New n-N alias counts on uncompleted active hops.
+is_trapped_alias_hop(hop, node) if {
+	is_trapped_alias(hop.scope_name, node)
+}
+
+is_trapped_alias_hop(hop, node) if {
+	max_c := object.get(hop, "max_count", 0)
+	max_c > 0
+	is_trapped_alias(sprintf("%s%d", [hop.scope_name, max_c]), node)
+}
+
+is_trapped_alias_hop(hop, _node) if {
+	is_alias_hop(hop)
+	not object.get(hop, "completed", false)
+	not is_valid_nn_alias_hop(hop)
+}
+
 # Dire Wolf Rule 6.1(b): packet originated from our own station.
 is_own_packet(bundle, node) if {
 	bundle.primary.source == node.local_eid
@@ -380,7 +409,7 @@ is_aprs_loop_or_trap(bundle, node) if {
 	traj := get_trajectory_payload(bundle)
 	hop := get_active_hop(traj)
 	is_alias_hop(hop)
-	is_trapped_alias(hop.scope_name, node)
+	is_trapped_alias_hop(hop, node)
 }
 
 is_externally_received(bundle, _node) if {
