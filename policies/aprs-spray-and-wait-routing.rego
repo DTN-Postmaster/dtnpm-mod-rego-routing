@@ -89,6 +89,13 @@ peer_already_visited_or_delivered(peer) if {
 }
 
 peer_already_visited_or_delivered(peer) if {
+	src := object.get(input.bundle, "source", "")
+	is_string(src)
+	src != ""
+	helpers.is_same_node(peer.peer_eid, src)
+}
+
+peer_already_visited_or_delivered(peer) if {
 	some h in object.get(input.bundle, "treb_visited_nodes", [])
 	helpers.is_same_node(peer.peer_eid, h)
 }

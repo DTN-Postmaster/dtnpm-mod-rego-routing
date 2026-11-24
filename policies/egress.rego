@@ -51,6 +51,11 @@ split_horizon_skip if {
 
 split_horizon_skip if {
 	not peer_is_destination
+	helpers.is_from_source(input.bundle, input.contact.peer_eid)
+}
+
+split_horizon_skip if {
+	not peer_is_destination
 	helpers.has_visited_node(input.bundle, input.node, input.contact.peer_eid)
 }
 

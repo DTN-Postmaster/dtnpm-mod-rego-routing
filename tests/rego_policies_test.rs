@@ -1239,3 +1239,161 @@ fn aprs_spray_and_wait_combined_decide_precedence_and_fallback() {
         .expect("Some(decide)");
     assert_eq!(dec_wait.action, "WAIT");
 }
+
+#[test]
+fn unified_default_routing_cla_aliases_source_exclusion_and_fallback() {
+    let suite = PolicySuite::compile(PolicySources::default()).expect("compile default");
+    assert!(suite.has_custom_decide());
+
+    let node = serde_json::json!({
+        "local_eid": "dtn://f4jxq/",
+        "node_eids": ["dtn://f4jxq/"],
+        "callsign": "F4JXQ",
+        "blacklist_sources": [],
+        "supported_aliases": ["TCPCL", "VHF", "10M", "QO100"],
+        "trapped_aliases": [],
+    });
+
+    // 1. Unregistered local-node destination -> WAIT (never leaked outward)
+    let dec_local = suite
+        .evaluate_rib_decide(&serde_json::json!({
+            "bundle": {
+                "source": "dtn://f4jxq-3/chat",
+                "destination": "dtn://f4jxq/typo",
+                "spray_quota": 4,
+            },
+            "peers": [
+                { "peer_eid": "dtn://kc1hag/", "peer_id": 2, "cla_aliases": ["TCPCL"] }
+            ],
+            "node": node,
+        }))
+        .expect("eval local")
+        .expect("Some(decide)");
+    assert_eq!(dec_local.action, "WAIT");
+
+    // 2. CLA/band alias active ("VHF", case-insensitive) -> strictly chooses peer on VHF CLA
+    let dec_vhf = suite
+        .evaluate_rib_decide(&serde_json::json!({
+            "bundle": {
+                "source": "dtn://f4jxq-2/chat",
+                "destination": "dtn://remote/chat",
+                "aprs_active_alias": "vhf",
+                "treb_visited_nodes": [],
+                "delivered_peers": [],
+            },
+            "peers": [
+                { "peer_eid": "dtn://kc1hag/", "peer_id": 1, "cla_aliases": ["TCPCL"] },
+                { "peer_eid": "dtn://f4klo/", "peer_id": 2, "cla_aliases": ["HQFBP", "VHF"] }
+            ],
+            "node": node,
+        }))
+        .expect("eval vhf")
+        .expect("Some(decide)");
+    assert_eq!(dec_vhf.action, "FORWARD");
+    assert_eq!(dec_vhf.next_hop.as_deref(), Some("dtn://f4klo/"));
+    assert_eq!(dec_vhf.peer_id, Some(2));
+    assert_eq!(dec_vhf.retain, Some(true));
+
+    // 3. CLA/band alias active ("QO100") with no matching CLA peer connected -> WAIT
+    let dec_qo100_wait = suite
+        .evaluate_rib_decide(&serde_json::json!({
+            "bundle": {
+                "source": "dtn://f4jxq-2/chat",
+                "destination": "dtn://remote/chat",
+                "aprs_active_alias": "QO100",
+                "treb_visited_nodes": [],
+                "delivered_peers": [],
+            },
+            "peers": [
+                { "peer_eid": "dtn://kc1hag/", "peer_id": 1, "cla_aliases": ["TCPCL"] }
+            ],
+            "node": node,
+        }))
+        .expect("eval qo100 wait")
+        .expect("Some(decide)");
+    assert_eq!(dec_qo100_wait.action, "WAIT");
+
+    // 4. Spray-and-Wait without Block 6 previous_node must still exclude `source` node
+    let dec_snw = suite
+        .evaluate_rib_decide(&serde_json::json!({
+            "bundle": {
+                "source": "dtn://f4jxq-3/chat",
+                "destination": "dtn://remote/chat",
+                "spray_quota": 4,
+                "treb_visited_nodes": [],
+                "delivered_peers": [],
+            },
+            "peers": [
+                { "peer_eid": "dtn://f4jxq-3/", "peer_id": 1, "cla_aliases": ["TCPCL"] },
+                { "peer_eid": "dtn://kc1hag/", "peer_id": 2, "cla_aliases": ["TCPCL"] }
+            ],
+            "node": node,
+        }))
+        .expect("eval snw")
+        .expect("Some(decide)");
+    assert_eq!(dec_snw.action, "FORWARD");
+    assert_eq!(dec_snw.next_hop.as_deref(), Some("dtn://kc1hag/"));
+    assert_eq!(dec_snw.retain, Some(true));
+
+    // 5. Plain bundle with offline destination -> FALLBACK to DefaultRib static routes
+    let dec_plain = suite
+        .evaluate_rib_decide(&serde_json::json!({
+            "bundle": {
+                "source": "dtn://f4jxq-3/chat",
+                "destination": "dtn://remote/chat",
+            },
+            "peers": [
+                { "peer_eid": "dtn://kc1hag/", "peer_id": 2, "cla_aliases": ["TCPCL"] }
+            ],
+            "node": node,
+        }))
+        .expect("eval plain")
+        .expect("Some(decide)");
+    assert_eq!(dec_plain.action, "FALLBACK");
+
+    // 6. Legacy WIDE1-1 is NOT matched by default when supported_aliases is empty
+    let default_cfg = dtnpm_mod_rego_routing::RegoRoutingConfig::default();
+    assert!(default_cfg.supported_aliases.is_empty());
+    assert!(default_cfg.trapped_aliases.is_empty());
+    let wide_ing = suite
+        .evaluate_ingress(&serde_json::json!({
+            "bundle": {
+                "primary": {
+                    "source": "dtn://stata/app",
+                    "destination": "dtn://statc/app",
+                    "creation_timestamp": { "time": 1000, "sequence_number": 1 },
+                    "lifetime": 60000,
+                    "processing_flags": { "delete_report_requested": false }
+                },
+                "extension_blocks": [{
+                    "block_type": 200,
+                    "payload": {
+                        "trajectory_control": {
+                            "active_hop_index": 0,
+                            "path_elements": [
+                                { "target_type": 2, "scope_name": "WIDE1", "max_count": 1, "remaining_count": 1, "completed": false }
+                            ]
+                        }
+                    }
+                }]
+            },
+            "node": {
+                "local_eid": "dtn://f4jxq/",
+                "node_eids": ["dtn://f4jxq/"],
+                "callsign": "F4JXQ",
+                "supported_aliases": default_cfg.supported_aliases,
+                "trapped_aliases": default_cfg.trapped_aliases,
+                "blacklist_sources": [],
+                "seen_cache": [],
+            },
+            "current_dtn_time_ms": 5000
+        }))
+        .expect("eval wide ingress");
+    assert!(
+        !wide_ing
+            .mutations
+            .iter()
+            .any(|m| m.operation == "MUTATE_APRS_ALIAS"),
+        "WIDE1 must not be serviced by default when supported_aliases is empty"
+    );
+}

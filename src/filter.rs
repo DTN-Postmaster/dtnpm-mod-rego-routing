@@ -16,8 +16,8 @@ use crate::blocks::{
     StagedBundleDecision, TrebData, TrebHopEntry, encode_spray_permit,
 };
 use crate::engine::{
-    RegoRoutingEngine, extract_spray_quota, extract_treb_visited_nodes, has_aprs_trajectory,
-    resolve_next_hop_eid,
+    RegoRoutingEngine, extract_aprs_active_alias, extract_spray_quota, extract_treb_visited_nodes,
+    has_aprs_trajectory, resolve_next_hop_eid,
 };
 use crate::policy::RegoDecision;
 
@@ -88,6 +88,15 @@ impl Classifier for RegoIngressClassifier {
             .as_deref()
             .and_then(resolve_next_hop_eid)
             .map(|e| e.to_string());
+        let aprs_active_alias = if decision
+            .mutations
+            .iter()
+            .any(|m| m.operation == "MUTATE_APRS_ALIAS")
+        {
+            extract_aprs_active_alias(ctx.bundle(), ctx.reader())
+        } else {
+            None
+        };
         let treb_block_type = self.engine.config().treb_block_type;
         let has_aprs = has_aprs_trajectory(ctx.bundle(), ctx.reader());
         let spray_quota = extract_spray_quota(ctx.bundle(), ctx.reader());
@@ -104,6 +113,7 @@ impl Classifier for RegoIngressClassifier {
             selected_route_action: decision.route_action.clone(),
             has_aprs_trajectory: has_aprs,
             aprs_strict_next_hop,
+            aprs_active_alias,
             treb_visited_nodes,
             spray_quota,
             spray_mode: None,

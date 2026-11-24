@@ -131,6 +131,17 @@ is_from_peer(bundle, peer_eid) if {
 	is_same_node(pib.previous_node_eid, peer_eid)
 }
 
+# Checks primary source EID against peer EID (guards senders omitting Block 6).
+is_from_source(bundle, peer_eid) if {
+	is_same_node(bundle.primary.source, peer_eid)
+}
+
+# Returns true if `peer` is reachable via a CLA advertising `alias_name` (case-insensitive).
+peer_matches_alias(peer, alias_name) if {
+	some a in object.get(peer, "cla_aliases", [])
+	lower(a) == lower(alias_name)
+}
+
 # Configurable TREB block type (default 201).
 treb_block_type(node) := object.get(node, "treb_block_type", constants.default_block_type_treb)
 
@@ -331,11 +342,13 @@ aprs_expected_strict_next_hop(traj, node) := next_hop.target_id if {
 }
 
 is_alias_supported(alias_name, node) if {
-	alias_name in object.get(node, "supported_aliases", [])
+	some a in object.get(node, "supported_aliases", [])
+	lower(a) == lower(alias_name)
 }
 
 is_trapped_alias(alias_name, node) if {
-	alias_name in object.get(node, "trapped_aliases", [])
+	some a in object.get(node, "trapped_aliases", [])
+	lower(a) == lower(alias_name)
 }
 
 # Dire Wolf Rule 6.1(b): packet originated from our own station.

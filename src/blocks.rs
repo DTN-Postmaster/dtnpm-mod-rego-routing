@@ -59,6 +59,8 @@ pub struct StagedBundleDecision {
     pub has_aprs_trajectory: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aprs_strict_next_hop: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aprs_active_alias: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub treb_visited_nodes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

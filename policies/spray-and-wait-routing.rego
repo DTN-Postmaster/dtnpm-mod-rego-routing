@@ -10,7 +10,7 @@ import data.dtn.helpers
 # hardy/bpa/docs/routing_subsystem_design.md):
 #   - Only install routes for explicitly authorized destination patterns and
 #     allowed neighbor peers.
-#   - Do NOT install blanket catch-all wildcards (`dtn://**`, `ipn:**`) toward
+#   - Do NOT install blanket catch-all wildcards (`dtn:**`, `ipn:**`) toward
 #     arbitrary peers: unmatched bundles remain in Hardy's `Waiting` state
 #     until an authorized route appears, and unregistered local services are not
 #     hijacked by catch-all forwarding rules.

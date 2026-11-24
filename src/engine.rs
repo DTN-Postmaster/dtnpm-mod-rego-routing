@@ -88,14 +88,8 @@ impl Default for RegoRoutingConfig {
             node_eids: vec!["ipn:1.0".to_string()],
             callsign: None,
             is_digipeater: false,
-            supported_aliases: vec!["WIDE1".to_string(), "WIDE2".to_string()],
-            trapped_aliases: vec![
-                "WIDE3".to_string(),
-                "WIDE4".to_string(),
-                "WIDE5".to_string(),
-                "WIDE6".to_string(),
-                "WIDE7".to_string(),
-            ],
+            supported_aliases: Vec::new(),
+            trapped_aliases: Vec::new(),
             hop_limit: 16,
             treb_block_type: DEFAULT_BLOCK_TYPE_TREB,
             record_treb: false,
@@ -293,6 +287,8 @@ pub struct NeighborPeer {
     pub cla_name: String,
     pub cla_type: String,
     pub cla_addr: String,
+    #[serde(default)]
+    pub cla_aliases: Vec<String>,
 }
 
 struct RegoRoutingState {
@@ -307,6 +303,7 @@ struct RegoRoutingState {
     next_audit_id: u64,
     route_tx: Option<tokio::sync::mpsc::Sender<DynamicRouteCommand>>,
     peers: HashMap<(String, String), Vec<NeighborPeer>>,
+    cla_aliases: HashMap<String, Vec<String>>,
     reconcile_notify: Arc<tokio::sync::Notify>,
     rib_policy_notify: Arc<tokio::sync::Notify>,
     policy_version: Arc<AtomicU64>,
@@ -369,6 +366,7 @@ impl RegoRoutingEngine {
                 next_audit_id: 1,
                 route_tx: None,
                 peers: HashMap::new(),
+                cla_aliases: HashMap::new(),
                 reconcile_notify: Arc::new(tokio::sync::Notify::new()),
                 rib_policy_notify: Arc::new(tokio::sync::Notify::new()),
                 policy_version: Arc::new(AtomicU64::new(0)),
@@ -463,6 +461,28 @@ impl RegoRoutingEngine {
         guard.policy_version.load(Ordering::Acquire)
     }
 
+    /// Registers canonical APRS aliases for a CLA (`cla_name`, `cla_type`) and updates
+    /// any currently connected neighbor peers on that CLA.
+    pub fn register_cla_aliases(&self, cla_name: &str, cla_type: &str, aliases: &[String]) {
+        let canonical = dtnpm_core::config::cla::canonical_cla_aliases(cla_type, aliases);
+        let (reconcile_notify, rib_notify) = {
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            guard
+                .cla_aliases
+                .insert(cla_name.to_string(), canonical.clone());
+            for ((peer_cla_name, _), entries) in &mut guard.peers {
+                if peer_cla_name == cla_name {
+                    for peer in entries {
+                        peer.cla_aliases = canonical.clone();
+                    }
+                }
+            }
+            guard.bump_policy_version()
+        };
+        reconcile_notify.notify_one();
+        rib_notify.notify_one();
+    }
+
     /// Records or updates connected neighbor peers for `(cla_name, cla_addr)` and
     /// triggers declarative RIB reconciliation.
     pub fn upsert_peers(
@@ -474,6 +494,10 @@ impl RegoRoutingEngine {
     ) {
         let notify = {
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            let cla_aliases =
+                guard.cla_aliases.get(cla_name).cloned().unwrap_or_else(|| {
+                    dtnpm_core::config::cla::canonical_cla_aliases(cla_type, &[])
+                });
             let key = (cla_name.to_string(), cla_addr.to_string());
             if peer_eids.is_empty() {
                 guard.peers.remove(&key);
@@ -485,6 +509,7 @@ impl RegoRoutingEngine {
                         cla_name: cla_name.to_string(),
                         cla_type: cla_type.to_string(),
                         cla_addr: cla_addr.to_string(),
+                        cla_aliases: cla_aliases.clone(),
                     })
                     .collect();
                 guard.peers.insert(key, entries);
@@ -522,21 +547,23 @@ impl RegoRoutingEngine {
 
     /// Evaluates `data.dtn.routing.routes` against the current node state and connected neighbor peers.
     pub fn evaluate_routing_table(&self) -> Result<Vec<DesiredRoute>, RegoRoutingError> {
-        let (suite, config, blacklist_sources, peers) = {
+        let (suite, config, blacklist_sources, peers, supported_aliases) = {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
             let blacklist_sources = guard.enabled_blacklist_sources();
             let mut peers: Vec<NeighborPeer> = guard.peers.values().flatten().cloned().collect();
             peers.sort_by(|a, b| a.peer_eid.cmp(&b.peer_eid));
+            let supported_aliases = effective_supported_aliases(&guard.config, &guard.cla_aliases);
             (
                 guard.suite.clone(),
                 guard.config.clone(),
                 blacklist_sources,
                 peers,
+                supported_aliases,
             )
         };
 
         let input = serde_json::json!({
-            "node": build_routing_node_json(&config, &blacklist_sources),
+            "node": build_routing_node_json(&config, &blacklist_sources, &supported_aliases),
             "peers": peers,
             "current_dtn_time_ms": DtnTime::now().millisecs(),
         });
@@ -557,6 +584,7 @@ impl RegoRoutingEngine {
             config,
             blacklist_sources,
             neighbor_peers,
+            supported_aliases,
             spray_quota,
             delivered_peers,
             delivered_local,
@@ -566,8 +594,15 @@ impl RegoRoutingEngine {
                 return Ok(None);
             }
             let blacklist_sources = guard.enabled_blacklist_sources();
-            let neighbor_peers: Vec<NeighborPeer> =
+            let mut neighbor_peers: Vec<NeighborPeer> =
                 guard.peers.values().flatten().cloned().collect();
+            neighbor_peers.sort_by(|a, b| {
+                a.peer_eid
+                    .cmp(&b.peer_eid)
+                    .then_with(|| a.cla_name.cmp(&b.cla_name))
+                    .then_with(|| a.cla_addr.cmp(&b.cla_addr))
+            });
+            let supported_aliases = effective_supported_aliases(&guard.config, &guard.cla_aliases);
             let spray_quota = guard.spray_tracker.get(&canonical_id);
             let delivered_peers = guard.delivered_peers.snapshot(&canonical_id);
             let delivered_local = guard.delivered_local.contains(&canonical_id);
@@ -576,30 +611,45 @@ impl RegoRoutingEngine {
                 guard.config.clone(),
                 blacklist_sources,
                 neighbor_peers,
+                supported_aliases,
                 spray_quota,
                 delivered_peers,
                 delivered_local,
             )
         };
 
+        let mut peer_match_counts: HashMap<String, usize> = HashMap::new();
         let mut peers_json: Vec<serde_json::Value> = connected_peers
             .iter()
             .map(|(node_id, peer_id)| {
                 let peer_eid = Eid::from(node_id.clone()).to_string();
-                let meta = neighbor_peers.iter().find(|p| p.peer_eid == peer_eid);
+                let occ = peer_match_counts.entry(peer_eid.clone()).or_insert(0);
+                let idx = *occ;
+                *occ += 1;
+                let matching: Vec<&NeighborPeer> = neighbor_peers
+                    .iter()
+                    .filter(|p| p.peer_eid == peer_eid)
+                    .collect();
+                let meta = matching.get(idx).or_else(|| matching.first()).copied();
                 serde_json::json!({
                     "peer_eid": peer_eid,
                     "node_id": node_id.to_string(),
                     "peer_id": peer_id,
                     "cla_name": meta.map(|m| m.cla_name.as_str()).unwrap_or(""),
+                    "cla_type": meta.map(|m| m.cla_type.as_str()).unwrap_or(""),
                     "cla_addr": meta.map(|m| m.cla_addr.as_str()).unwrap_or(""),
+                    "cla_aliases": meta.map(|m| m.cla_aliases.clone()).unwrap_or_default(),
                 })
             })
             .collect();
         peers_json.sort_by(|a, b| {
             let ea = a.get("peer_eid").and_then(|v| v.as_str()).unwrap_or("");
             let eb = b.get("peer_eid").and_then(|v| v.as_str()).unwrap_or("");
-            ea.cmp(eb)
+            ea.cmp(eb).then_with(|| {
+                let pa = a.get("peer_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let pb = b.get("peer_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                pa.cmp(&pb)
+            })
         });
 
         let payload_len = bundle
@@ -624,6 +674,9 @@ impl RegoRoutingEngine {
         let aprs_strict_next_hop = staged_decision
             .as_ref()
             .and_then(|s| s.aprs_strict_next_hop.clone());
+        let aprs_active_alias = staged_decision
+            .as_ref()
+            .and_then(|s| s.aprs_active_alias.clone());
         let treb_visited_nodes = staged_decision
             .as_ref()
             .map(|s| s.treb_visited_nodes.clone())
@@ -647,6 +700,7 @@ impl RegoRoutingEngine {
                 "route_key": route_key,
                 "has_aprs_trajectory": has_aprs_trajectory,
                 "aprs_strict_next_hop": aprs_strict_next_hop,
+                "aprs_active_alias": aprs_active_alias,
                 "treb_visited_nodes": treb_visited_nodes,
                 "delivered_peers": delivered_peers,
                 "delivered_local": delivered_local,
@@ -657,7 +711,7 @@ impl RegoRoutingEngine {
                 "spray_quota": spray_quota,
             },
             "peers": peers_json,
-            "node": build_routing_node_json(&config, &blacklist_sources),
+            "node": build_routing_node_json(&config, &blacklist_sources, &supported_aliases),
             "current_dtn_time_ms": DtnTime::now().millisecs(),
         });
 
@@ -891,7 +945,7 @@ impl RegoRoutingEngine {
         metadata: &BundleMetadata,
         commit_state: bool,
     ) -> Result<RegoDecision, RegoRoutingError> {
-        let (suite, config, blacklist_sources, seen_snapshot) = {
+        let (suite, config, blacklist_sources, seen_snapshot, supported_aliases) = {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
             let blacklist_sources: Vec<String> = guard
                 .blacklist
@@ -899,11 +953,13 @@ impl RegoRoutingEngine {
                 .filter(|b| b.enabled)
                 .map(|b| b.eid_pattern.clone())
                 .collect();
+            let supported_aliases = effective_supported_aliases(&guard.config, &guard.cla_aliases);
             (
                 guard.suite.clone(),
                 guard.config.clone(),
                 blacklist_sources,
                 guard.seen_cache.snapshot(),
+                supported_aliases,
             )
         };
 
@@ -916,7 +972,7 @@ impl RegoRoutingEngine {
                 "node_eids": config.node_eids,
                 "callsign": config.callsign.as_deref().unwrap_or(""),
                 "is_digipeater": config.is_digipeater,
-                "supported_aliases": config.supported_aliases,
+                "supported_aliases": supported_aliases,
                 "trapped_aliases": config.trapped_aliases,
                 "hop_limit": config.hop_limit,
                 "treb_block_type": config.treb_block_type,
@@ -1089,6 +1145,11 @@ impl RegoRoutingEngine {
         {
             return None;
         }
+        if resolve_next_hop_eid(&bundle.bpv7.primary.id.source.to_string()).as_ref()
+            == Some(&canonical_target_eid)
+        {
+            return None;
+        }
         if staged
             .treb_visited_nodes
             .iter()
@@ -1134,12 +1195,14 @@ impl RegoRoutingEngine {
         next_hop: &Eid,
     ) -> Result<RegoDecision, RegoRoutingError> {
         let canonical_id = canonical_bundle_key(bundle);
-        let (suite, config, tracked_quota) = {
+        let (suite, config, tracked_quota, supported_aliases) = {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let supported_aliases = effective_supported_aliases(&guard.config, &guard.cla_aliases);
             (
                 guard.suite.clone(),
                 guard.config.clone(),
                 guard.spray_tracker.get(&canonical_id),
+                supported_aliases,
             )
         };
 
@@ -1157,7 +1220,7 @@ impl RegoRoutingEngine {
                 "node_eids": config.node_eids,
                 "callsign": config.callsign.as_deref().unwrap_or(""),
                 "is_digipeater": config.is_digipeater,
-                "supported_aliases": config.supported_aliases,
+                "supported_aliases": supported_aliases,
                 "trapped_aliases": config.trapped_aliases,
                 "hop_limit": config.hop_limit,
                 "treb_block_type": config.treb_block_type,
@@ -1254,6 +1317,10 @@ impl RegoRoutingEngine {
 }
 
 impl dtnpm_core::cla_observer::PeerObserver for RegoRoutingEngine {
+    fn on_cla_registered(&self, cla_name: &str, cla_type: &str, aliases: &[String]) {
+        self.register_cla_aliases(cla_name, cla_type, aliases);
+    }
+
     fn on_peer_up(&self, cla_name: &str, cla_type: &str, addr: &ClaAddress, node_ids: &[NodeId]) {
         let peer_eids: Vec<String> = node_ids
             .iter()
@@ -1370,6 +1437,33 @@ pub(crate) fn extract_spray_quota<'a>(bundle: &Bundle, reader: &'a dyn Reader<'a
             && let Ok(q) = decode_spray_permit(&bytes)
         {
             return Some(q);
+        }
+    }
+    None
+}
+
+pub(crate) fn extract_aprs_active_alias<'a>(
+    bundle: &Bundle,
+    reader: &'a dyn Reader<'a>,
+) -> Option<String> {
+    let mut block_nums: BTreeSet<u64> = bundle.blocks.keys().copied().collect();
+    block_nums.remove(&0);
+    block_nums.remove(&1);
+
+    for bn in block_nums {
+        let Some(blk) = bundle.blocks.get(&bn) else {
+            continue;
+        };
+        if u64::from(blk.block_type) == BLOCK_TYPE_MESH_ROUTING
+            && let Some(bytes) = read_block_bytes(reader, bn)
+            && let Ok(mesh) = MeshRoutingData::decode_cbor(&bytes)
+            && let Some(traj) = mesh.trajectory_control
+            && let Some(crate::blocks::PathElement::Alias(alias)) =
+                traj.path_elements.get(traj.active_hop_index as usize)
+            && !alias.completed
+            && alias.remaining_count > 0
+        {
+            return Some(alias.scope_name.to_ascii_uppercase());
         }
     }
     None
@@ -1593,16 +1687,39 @@ pub fn build_bundle_json<'a>(
     })
 }
 
+fn effective_supported_aliases(
+    config: &RegoRoutingConfig,
+    cla_aliases: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for raw in &config.supported_aliases {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            set.insert(trimmed.to_ascii_uppercase());
+        }
+    }
+    for aliases in cla_aliases.values() {
+        for raw in aliases {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                set.insert(trimmed.to_ascii_uppercase());
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
 fn build_routing_node_json(
     config: &RegoRoutingConfig,
     blacklist_sources: &[String],
+    supported_aliases: &[String],
 ) -> serde_json::Value {
     serde_json::json!({
         "local_eid": config.local_eid,
         "node_eids": config.node_eids,
         "callsign": config.callsign.as_deref().unwrap_or(""),
         "is_digipeater": config.is_digipeater,
-        "supported_aliases": config.supported_aliases,
+        "supported_aliases": supported_aliases,
         "trapped_aliases": config.trapped_aliases,
         "hop_limit": config.hop_limit,
         "treb_block_type": config.treb_block_type,
