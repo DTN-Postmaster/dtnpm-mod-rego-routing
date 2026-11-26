@@ -1130,9 +1130,15 @@ mod tests {
         assert!(parse_ansrvr_command("CQ ares").is_err());
         assert!(parse_ansrvr_command("NOPE foo").is_err());
 
-        let reserved = vec!["TCPCL".to_string(), "VHF".to_string(), "QO100".to_string()];
+        let reserved = vec![
+            "TCPCL".to_string(),
+            "FILE".to_string(),
+            "VHF".to_string(),
+            "QO100".to_string(),
+        ];
         assert_eq!(validate_group_name("ares_1", &reserved).unwrap(), "ARES_1");
         assert!(validate_group_name("tcpcl", &reserved).is_err());
+        assert!(validate_group_name("file", &reserved).is_err());
         assert!(validate_group_name("vhf", &reserved).is_err());
         assert!(validate_group_name("bad-name", &reserved).is_err());
         assert!(validate_group_name("", &reserved).is_err());

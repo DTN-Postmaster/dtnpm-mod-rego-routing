@@ -527,8 +527,8 @@ impl RegoRoutingEngine {
     pub fn reserved_cla_aliases(&self) -> Vec<String> {
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
         let mut set = BTreeSet::new();
-        for builtin in ["TCPCL", "LTP", "HQFBP", "MERCURY"] {
-            set.insert(builtin.to_string());
+        for builtin in dtnpm_core::config::cla::BUILTIN_CLA_TRANSPORT_ALIASES {
+            set.insert((*builtin).to_string());
         }
         for aliases in guard.cla_aliases.values() {
             for a in aliases {
@@ -1850,4 +1850,21 @@ fn build_routing_node_json(
         "record_treb": config.record_treb,
         "blacklist_sources": blacklist_sources,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_cla_aliases_includes_all_builtin_transport_tags() {
+        let engine = RegoRoutingEngine::new(RegoRoutingConfig::default()).unwrap();
+        let reserved = engine.reserved_cla_aliases();
+        for builtin in ["TCPCL", "LTP", "HQFBP", "MERCURY", "FILE"] {
+            assert!(
+                reserved.contains(&builtin.to_string()),
+                "reserved_cla_aliases missing built-in tag '{builtin}': {reserved:?}"
+            );
+        }
+    }
 }
