@@ -1433,3 +1433,108 @@ fn unified_default_routing_cla_aliases_source_exclusion_and_fallback() {
         );
     }
 }
+
+#[test]
+fn local_service_destination_triggers_deliver_local_even_with_aprs_path_and_hop_limit() {
+    let suite = PolicySuite::compile(PolicySources::default()).expect("compile");
+
+    // Node with bare admin EID and no explicit callsign (default dtnpm config)
+    let f4jxq_node = serde_json::json!({
+        "local_eid": "dtn://f4jxq/",
+        "node_eids": ["dtn://f4jxq/"],
+        "callsign": "",
+        "is_digipeater": false,
+        "supported_aliases": [],
+        "trapped_aliases": [],
+        "hop_limit": 16,
+        "treb_block_type": 201,
+        "record_treb": false,
+        "blacklist_sources": [],
+        "seen_cache": [],
+    });
+
+    // 1. Ping to local service dtn://f4jxq/echo with --aprs-path "f4jxq" and exhausted hop count
+    let local_ping = suite
+        .evaluate_ingress(&serde_json::json!({
+            "bundle": base_bundle("dtn://f4jxq-2/dtnping-1", "dtn://f4jxq/echo", vec![
+                serde_json::json!({ "block_type": 10, "hop_count": 5, "hop_limit": 5 }),
+                serde_json::json!({
+                    "block_type": 200,
+                    "payload": {
+                        "trajectory_control": {
+                            "active_hop_index": 0,
+                            "path_elements": [
+                                { "target_type": 1, "target_id": "f4jxq", "completed": false }
+                            ]
+                        }
+                    }
+                })
+            ]),
+            "node": f4jxq_node,
+            "current_dtn_time_ms": 5000,
+        }))
+        .expect("eval local ping");
+    assert_eq!(local_ping.action, "DELIVER_LOCAL");
+    assert_eq!(local_ping.route_key, None);
+
+    // 2. IPN service destination ipn:1.7 on node ipn:1.0
+    let ipn_node = serde_json::json!({
+        "local_eid": "ipn:1.0",
+        "node_eids": ["ipn:1.0"],
+        "callsign": "",
+        "supported_aliases": [],
+        "trapped_aliases": [],
+        "blacklist_sources": [],
+        "seen_cache": [],
+    });
+    let local_ipn = suite
+        .evaluate_ingress(&serde_json::json!({
+            "bundle": base_bundle("ipn:2.1", "ipn:1.7", vec![]),
+            "node": ipn_node,
+            "current_dtn_time_ms": 5000,
+        }))
+        .expect("eval local ipn");
+    assert_eq!(local_ipn.action, "DELIVER_LOCAL");
+    assert_eq!(local_ipn.route_key, None);
+
+    // 2b. 3-element IPN (ipn:0.1.7) matches 2-element node EID (ipn:1.0) per RFC 9758 allocator-0
+    let local_ipn_3 = suite
+        .evaluate_ingress(&serde_json::json!({
+            "bundle": base_bundle("ipn:2.1", "ipn:0.1.7", vec![]),
+            "node": ipn_node,
+            "current_dtn_time_ms": 5000,
+        }))
+        .expect("eval local ipn 3-part");
+    assert_eq!(local_ipn_3.action, "DELIVER_LOCAL");
+    assert_eq!(local_ipn_3.route_key, None);
+
+    // 3. Relay with empty callsign still matches bare strict hop "f4jxq" when destination is remote
+    let transit_dec = suite
+        .evaluate_ingress(&serde_json::json!({
+            "bundle": base_bundle("dtn://f4jxq-2/dtnping-1", "dtn://remote/echo", vec![
+                serde_json::json!({
+                    "block_type": 200,
+                    "payload": {
+                        "trajectory_control": {
+                            "active_hop_index": 0,
+                            "path_elements": [
+                                { "target_type": 1, "target_id": "f4jxq", "completed": false },
+                                { "target_type": 1, "target_id": "statb", "completed": false }
+                            ]
+                        }
+                    }
+                })
+            ]),
+            "node": f4jxq_node,
+            "current_dtn_time_ms": 5000,
+        }))
+        .expect("eval transit bare strict");
+    assert_eq!(transit_dec.action, "ACCEPT");
+    assert_eq!(transit_dec.route_key.as_deref(), Some("statb"));
+    assert!(
+        transit_dec
+            .mutations
+            .iter()
+            .any(|m| m.operation == "MUTATE_APRS_STRICT")
+    );
+}

@@ -105,6 +105,16 @@ impl Default for RegoRoutingConfig {
     }
 }
 
+fn same_node_eid(a: &Eid, b: &Eid) -> bool {
+    match (a, b) {
+        (Eid::Dtn { node_name: na, .. }, Eid::Dtn { node_name: nb, .. }) => {
+            na.node_name.eq_ignore_ascii_case(&nb.node_name)
+        }
+        (Eid::Ipn { fqnn: fa, .. }, Eid::Ipn { fqnn: fb, .. }) => fa == fb,
+        _ => a == b,
+    }
+}
+
 /// Resolves a Rego `route_key` (either a full EID like `"dtn://statc/files"` or a
 /// callsign like `"STATB"`) into the administrative node EID (`"dtn://statc/"` / `"dtn://statb/"`).
 #[must_use]
@@ -1192,6 +1202,21 @@ impl RegoRoutingEngine {
                 warn!(bundle_id = %key, "Failed to persist delivered_local state: {err}");
             }
         }
+    }
+
+    /// Returns `true` if `eid` belongs to the local BPA node (admin EID or any local service).
+    pub fn is_local_eid(&self, eid: &Eid) -> bool {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if resolve_next_hop_eid(&guard.config.local_eid)
+            .is_some_and(|local| same_node_eid(eid, &local))
+        {
+            return true;
+        }
+        guard
+            .config
+            .node_eids
+            .iter()
+            .any(|raw| resolve_next_hop_eid(raw).is_some_and(|local| same_node_eid(eid, &local)))
     }
 
     /// Returns `true` if `peer_eid` matches any enabled source blacklist pattern.

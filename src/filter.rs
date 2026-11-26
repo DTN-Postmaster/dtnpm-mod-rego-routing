@@ -132,9 +132,16 @@ impl Classifier for RegoIngressClassifier {
         delta.set(&REGO_BUNDLE_DECISION, &staged);
 
         if decision.action == "ACCEPT"
+            && !self.engine.is_local_eid(&ctx.bundle().primary.destination)
             && let Some(rk) = &decision.route_key
         {
             match resolve_next_hop_eid(rk) {
+                Some(next_hop_eid) if self.engine.is_local_eid(&next_hop_eid) => {
+                    debug!(
+                        route_key = %rk,
+                        "Ignoring local route_key override so DefaultRib delivers to destination service"
+                    );
+                }
                 Some(next_hop_eid) => {
                     delta.route_key = Some(next_hop_eid.clone());
                     let action = match decision.route_action.as_deref() {
@@ -278,6 +285,10 @@ pub fn build_filter_pack(engine: Arc<RegoRoutingEngine>) -> FilterPack {
     let mut pack = FilterPack::new("dtnpm-rego-routing");
     pack.ingress_classifier(
         "rego-ingress-classifier",
+        RegoIngressClassifier::new(engine.clone()),
+    )
+    .originate_classifier(
+        "rego-originate-classifier",
         RegoIngressClassifier::new(engine.clone()),
     )
     .egress_rewriter("rego-egress-rewriter", RegoEgressRewriter::new(engine));

@@ -637,7 +637,12 @@ impl AnsrvrService {
         Ok(())
     }
 
-    async fn send_text_bundle(&self, destination: &Eid, text: String) {
+    async fn send_text_bundle(
+        &self,
+        destination: &Eid,
+        text: String,
+        reply_routing: Option<&dtnpm_core::mesh_blocks::ReplyRoutingPlan>,
+    ) {
         let src_opt = self.service_eid.read().ok().and_then(|g| g.clone());
         let Some(source_eid) = src_opt else {
             warn!("AnsrvrService: cannot send bundle before registration");
@@ -649,10 +654,20 @@ impl AnsrvrService {
             return;
         };
 
-        let built = Builder::new(source_eid, destination.clone())
+        let mut builder = Builder::new(source_eid, destination.clone())
             .with_payload(text.into_bytes().into())
-            .with_lifetime(std::time::Duration::from_secs(3600))
-            .build(CreationTimestamp::now());
+            .with_lifetime(std::time::Duration::from_secs(3600));
+        if let Some(plan) = reply_routing {
+            builder = match dtnpm_core::mesh_blocks::apply_reply_routing(builder, plan) {
+                Ok(b) => b,
+                Err(err) => {
+                    warn!("AnsrvrService: failed to attach reply routing: {err}");
+                    return;
+                }
+            };
+        }
+
+        let built = builder.build(CreationTimestamp::now());
         let (bundle, raw_bytes) = match built {
             Ok(v) => v,
             Err(err) => {
@@ -689,11 +704,12 @@ impl AnsrvrService {
         now_ms: i64,
         ttl_ms: i64,
         is_keepalive: bool,
+        reply_routing: Option<&dtnpm_core::mesh_blocks::ReplyRoutingPlan>,
     ) {
         let group = match validate_group_name(raw_group, reserved) {
             Ok(g) => g,
             Err(err) => {
-                self.send_text_bundle(source_eid, format!("ERR: {err}"))
+                self.send_text_bundle(source_eid, format!("ERR: {err}"), reply_routing)
                     .await;
                 return;
             }
@@ -730,11 +746,12 @@ impl AnsrvrService {
                 self.send_text_bundle(
                     source_eid,
                     format!("OK: {verb} {group} (TTL {ttl_display})"),
+                    reply_routing,
                 )
                 .await;
             }
             Ok(Err(err)) => {
-                self.send_text_bundle(source_eid, format!("ERR: {err}"))
+                self.send_text_bundle(source_eid, format!("ERR: {err}"), reply_routing)
                     .await;
             }
             Err(err) => {
@@ -743,11 +760,17 @@ impl AnsrvrService {
         }
     }
 
-    async fn handle_command(&self, source_eid: &Eid, sender_node_eid: &str, payload_text: &str) {
+    async fn handle_command(
+        &self,
+        source_eid: &Eid,
+        sender_node_eid: &str,
+        payload_text: &str,
+        reply_routing: Option<&dtnpm_core::mesh_blocks::ReplyRoutingPlan>,
+    ) {
         let cmd = match parse_ansrvr_command(payload_text) {
             Ok(c) => c,
             Err(msg) => {
-                self.send_text_bundle(source_eid, format!("ERR: {msg}"))
+                self.send_text_bundle(source_eid, format!("ERR: {msg}"), reply_routing)
                     .await;
                 return;
             }
@@ -761,7 +784,8 @@ impl AnsrvrService {
         match cmd {
             AnsrvrCommand::Help => {
                 let help = "ANSRVR commands: J <GROUP> | U <GROUP> | K <GROUP> | L [GROUP] | CQ <GROUP> <MSG>";
-                self.send_text_bundle(source_eid, help.to_string()).await;
+                self.send_text_bundle(source_eid, help.to_string(), reply_routing)
+                    .await;
             }
             AnsrvrCommand::Join(raw_group) => {
                 self.handle_join_or_keepalive(
@@ -772,6 +796,7 @@ impl AnsrvrService {
                     now_ms,
                     ttl_ms,
                     false,
+                    reply_routing,
                 )
                 .await;
             }
@@ -784,6 +809,7 @@ impl AnsrvrService {
                     now_ms,
                     ttl_ms,
                     true,
+                    reply_routing,
                 )
                 .await;
             }
@@ -791,7 +817,7 @@ impl AnsrvrService {
                 let group = match validate_group_name(&raw_group, &reserved) {
                     Ok(g) => g,
                     Err(err) => {
-                        self.send_text_bundle(source_eid, format!("ERR: {err}"))
+                        self.send_text_bundle(source_eid, format!("ERR: {err}"), reply_routing)
                             .await;
                         return;
                     }
@@ -806,15 +832,23 @@ impl AnsrvrService {
                 match res {
                     Ok(Ok((true, map))) => {
                         self.engine.set_group_members(map);
-                        self.send_text_bundle(source_eid, format!("OK: Left {group}"))
-                            .await;
+                        self.send_text_bundle(
+                            source_eid,
+                            format!("OK: Left {group}"),
+                            reply_routing,
+                        )
+                        .await;
                     }
                     Ok(Ok((false, _))) => {
-                        self.send_text_bundle(source_eid, format!("OK: Not subscribed to {group}"))
-                            .await;
+                        self.send_text_bundle(
+                            source_eid,
+                            format!("OK: Not subscribed to {group}"),
+                            reply_routing,
+                        )
+                        .await;
                     }
                     Ok(Err(err)) => {
-                        self.send_text_bundle(source_eid, format!("ERR: {err}"))
+                        self.send_text_bundle(source_eid, format!("ERR: {err}"), reply_routing)
                             .await;
                     }
                     Err(err) => warn!("ANSRVR unjoin task failed: {err}"),
@@ -829,8 +863,12 @@ impl AnsrvrService {
                 .await;
                 match res {
                     Ok(Ok(groups)) if groups.is_empty() => {
-                        self.send_text_bundle(source_eid, "GROUPS: (none)".to_string())
-                            .await;
+                        self.send_text_bundle(
+                            source_eid,
+                            "GROUPS: (none)".to_string(),
+                            reply_routing,
+                        )
+                        .await;
                     }
                     Ok(Ok(groups)) => {
                         let summary: Vec<String> = groups
@@ -840,11 +878,12 @@ impl AnsrvrService {
                         self.send_text_bundle(
                             source_eid,
                             format_bounded_list("GROUPS: ", &summary, MAX_LIST_REPLY_BYTES),
+                            reply_routing,
                         )
                         .await;
                     }
                     Ok(Err(err)) => {
-                        self.send_text_bundle(source_eid, format!("ERR: {err}"))
+                        self.send_text_bundle(source_eid, format!("ERR: {err}"), reply_routing)
                             .await;
                     }
                     Err(err) => warn!("ANSRVR list_groups task failed: {err}"),
@@ -854,7 +893,7 @@ impl AnsrvrService {
                 let group = match validate_group_name(&raw_group, &reserved) {
                     Ok(g) => g,
                     Err(err) => {
-                        self.send_text_bundle(source_eid, format!("ERR: {err}"))
+                        self.send_text_bundle(source_eid, format!("ERR: {err}"), reply_routing)
                             .await;
                         return;
                     }
@@ -868,8 +907,12 @@ impl AnsrvrService {
                 .await;
                 match res {
                     Ok(Ok(members)) if members.is_empty() => {
-                        self.send_text_bundle(source_eid, format!("GROUP {group}: (empty)"))
-                            .await;
+                        self.send_text_bundle(
+                            source_eid,
+                            format!("GROUP {group}: (empty)"),
+                            reply_routing,
+                        )
+                        .await;
                     }
                     Ok(Ok(members)) => {
                         let list: Vec<String> = members.into_iter().map(|m| m.member_eid).collect();
@@ -877,11 +920,12 @@ impl AnsrvrService {
                         self.send_text_bundle(
                             source_eid,
                             format_bounded_list(&prefix, &list, MAX_LIST_REPLY_BYTES),
+                            reply_routing,
                         )
                         .await;
                     }
                     Ok(Err(err)) => {
-                        self.send_text_bundle(source_eid, format!("ERR: {err}"))
+                        self.send_text_bundle(source_eid, format!("ERR: {err}"), reply_routing)
                             .await;
                     }
                     Err(err) => warn!("ANSRVR list_group_members task failed: {err}"),
@@ -894,7 +938,7 @@ impl AnsrvrService {
                 let group = match validate_group_name(&raw_group, &reserved) {
                     Ok(g) => g,
                     Err(err) => {
-                        self.send_text_bundle(source_eid, format!("ERR: {err}"))
+                        self.send_text_bundle(source_eid, format!("ERR: {err}"), reply_routing)
                             .await;
                         return;
                     }
@@ -903,6 +947,7 @@ impl AnsrvrService {
                     self.send_text_bundle(
                         source_eid,
                         format!("ERR: CQ rate limit exceeded, retry in {wait_secs}s"),
+                        reply_routing,
                     )
                     .await;
                     return;
@@ -917,7 +962,7 @@ impl AnsrvrService {
                 let members = match members_res {
                     Ok(Ok(m)) => m,
                     Ok(Err(err)) => {
-                        self.send_text_bundle(source_eid, format!("ERR: {err}"))
+                        self.send_text_bundle(source_eid, format!("ERR: {err}"), reply_routing)
                             .await;
                         return;
                     }
@@ -934,13 +979,14 @@ impl AnsrvrService {
                 for target in targets {
                     if let Ok(dest_eid) = target.member_eid.parse::<Eid>() {
                         let body = format!("[{group}] {source_eid}: {message}");
-                        self.send_text_bundle(&dest_eid, body).await;
+                        self.send_text_bundle(&dest_eid, body, None).await;
                         sent_count += 1;
                     }
                 }
                 self.send_text_bundle(
                     source_eid,
                     format!("OK: CQ {group} delivered to {sent_count} subscriber(s)"),
+                    reply_routing,
                 )
                 .await;
             }
@@ -1068,13 +1114,27 @@ impl Service for AnsrvrService {
             return Ok(());
         };
 
+        let local_eid = self
+            .service_eid
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| bundle.primary.destination.clone());
+        let reply_routing =
+            dtnpm_core::mesh_blocks::derive_reply_routing(bundle, &parsed.data, &local_eid);
+
         let payload_text = String::from_utf8_lossy(payload_slice).to_string();
         let sender_node_eid = resolve_next_hop_eid(&source_eid.to_string())
             .map(|e| e.to_string())
             .unwrap_or_else(|| source_eid.to_string());
 
-        self.handle_command(source_eid, &sender_node_eid, &payload_text)
-            .await;
+        self.handle_command(
+            source_eid,
+            &sender_node_eid,
+            &payload_text,
+            Some(&reply_routing),
+        )
+        .await;
         Ok(())
     }
 }

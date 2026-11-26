@@ -960,3 +960,92 @@ async fn mixed_aprs_and_spray_and_wait_bypass_precedence_and_post_path_fallback(
         Some("STATA,STATB*,STATC")
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aprs_strict_path_targeting_final_destination_delivers_to_local_service() {
+    for target_callsign in [None, Some("F4JXQ")] {
+        let node_a_id: NodeId = "dtn://f4jxq-2/".parse().expect("node_a_id");
+        let node_b_id: NodeId = "dtn://f4jxq/".parse().expect("node_b_id");
+
+        let mod_a = RegoRoutingModule::with_config(RegoRoutingConfig {
+            local_eid: "dtn://f4jxq-2/".to_string(),
+            node_eids: vec!["dtn://f4jxq-2/".to_string()],
+            ..Default::default()
+        })
+        .expect("mod_a");
+        let mut bpa_a_builder = Bpa::builder()
+            .node_ids([node_a_id].as_slice().try_into().expect("node_a_ids"))
+            .routing_agent("rego_routing".to_string(), mod_a.routing_agent().clone())
+            .rib({
+                let eng = mod_a.engine().clone();
+                move |default_rib| Arc::new(RegoRib::new(default_rib, eng))
+            });
+        for pack in mod_a.filter_packs() {
+            bpa_a_builder = bpa_a_builder.add_filters(pack);
+        }
+        let bpa_a = Arc::new(bpa_a_builder.build().await.expect("bpa_a"));
+        bpa_a.start(false).await;
+
+        let mod_b = RegoRoutingModule::with_config(RegoRoutingConfig {
+            local_eid: "dtn://f4jxq/".to_string(),
+            node_eids: vec!["dtn://f4jxq/".to_string()],
+            callsign: target_callsign.map(ToString::to_string),
+            ..Default::default()
+        })
+        .expect("mod_b");
+        let mut bpa_b_builder = Bpa::builder()
+            .node_ids([node_b_id].as_slice().try_into().expect("node_b_ids"))
+            .routing_agent("rego_routing".to_string(), mod_b.routing_agent().clone())
+            .rib({
+                let eng = mod_b.engine().clone();
+                move |default_rib| Arc::new(RegoRib::new(default_rib, eng))
+            });
+        for pack in mod_b.filter_packs() {
+            bpa_b_builder = bpa_b_builder.add_filters(pack);
+        }
+        let bpa_b = Arc::new(bpa_b_builder.build().await.expect("bpa_b"));
+        bpa_b.start(false).await;
+
+        let (delivered_tx, mut delivered_rx) = channel(4);
+        let echo_svc = Arc::new(MockFileService {
+            sink: Once::new(),
+            delivered_tx,
+        });
+        bpa_b
+            .register_service(ServiceId::Dtn("echo".into()), echo_svc)
+            .await
+            .expect("register echo service on dtn://f4jxq/");
+
+        let mut rx_a_to_b = connect_outbound_peer(&bpa_a, "a_to_b", "dtn://f4jxq/").await;
+        let cla_b_in = register_inbound_cla(&bpa_b, "cla_b_in").await;
+
+        let src_eid: Eid = "dtn://f4jxq-2/dtnping-1".parse().expect("src");
+        let dst_eid: Eid = "dtn://f4jxq/echo".parse().expect("dst");
+        let builder = Builder::new(src_eid, dst_eid).with_payload(b"ping-aprs".as_slice().into());
+        let builder = apply_routing_extensions(builder, None, Some("f4jxq"), None)
+            .expect("apply aprs-path f4jxq");
+        let (_bundle, raw_bundle) = builder.build(CreationTimestamp::now()).expect("build");
+
+        let cla_a_in = register_inbound_cla(&bpa_a, "cla_a_in").await;
+        dispatch_bundle(&cla_a_in, None, Bytes::from(raw_bundle.into_vec())).await;
+
+        let wire_at_b = timeout(Duration::from_secs(5), rx_a_to_b.recv())
+            .await
+            .expect("timeout waiting for f4jxq-2 -> f4jxq")
+            .expect("rx_a_to_b closed");
+        dispatch_bundle(&cla_b_in, Some("dtn://f4jxq-2/"), wire_at_b).await;
+
+        let delivered = timeout(Duration::from_secs(5), delivered_rx.recv())
+            .await
+            .expect("timeout waiting for delivery to dtn://f4jxq/echo")
+            .expect("delivered_rx closed");
+        let parsed = parse(delivered).expect("parse delivered bundle");
+        let payload = parsed
+            .bundle
+            .blocks
+            .get(&1)
+            .and_then(|b| b.payload(&parsed.data))
+            .expect("payload block");
+        assert_eq!(payload, b"ping-aprs");
+    }
+}

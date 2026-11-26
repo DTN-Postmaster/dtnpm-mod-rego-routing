@@ -77,7 +77,7 @@ is_same_node(eid_a, eid_b) if {
 	node_a := split(trim_prefix(eid_a, "dtn://"), "/")[0]
 	node_b := split(trim_prefix(eid_b, "dtn://"), "/")[0]
 	node_a != ""
-	node_a == node_b
+	lower(node_a) == lower(node_b)
 }
 
 is_same_node(eid_a, eid_b) if {
@@ -101,14 +101,36 @@ is_same_node(eid_a, eid_b) if {
 	parts_a[0] == parts_b[0]
 }
 
-# Returns all EIDs owned by the local BPA node.
+is_same_node(eid_a, eid_b) if {
+	startswith(eid_a, "ipn:")
+	startswith(eid_b, "ipn:")
+	parts_a := split(trim_prefix(eid_a, "ipn:"), ".")
+	parts_b := split(trim_prefix(eid_b, "ipn:"), ".")
+	count(parts_a) == 3
+	count(parts_b) == 2
+	parts_a[0] == "0"
+	parts_a[1] == parts_b[0]
+}
+
+is_same_node(eid_a, eid_b) if {
+	startswith(eid_a, "ipn:")
+	startswith(eid_b, "ipn:")
+	parts_a := split(trim_prefix(eid_a, "ipn:"), ".")
+	parts_b := split(trim_prefix(eid_b, "ipn:"), ".")
+	count(parts_a) == 2
+	count(parts_b) == 3
+	parts_b[0] == "0"
+	parts_a[0] == parts_b[1]
+}
+
+# Returns true when `dest_eid` belongs to the local BPA node (admin EID or any local service).
 is_local_destination(dest_eid, node) if {
-	dest_eid == node.local_eid
+	is_same_node(dest_eid, node.local_eid)
 }
 
 is_local_destination(dest_eid, node) if {
 	some local_id in object.get(node, "node_eids", [])
-	dest_eid == local_id
+	is_same_node(dest_eid, local_id)
 }
 
 # Canonical bundle deduplication key.
@@ -271,7 +293,7 @@ is_strict_match(hop, node) if {
 	is_strict_hop(hop)
 	target := object.get(hop, "target_id", "")
 	target != ""
-	is_same_node(target, node.local_eid)
+	strict_target_matches_peer(target, node.local_eid)
 }
 
 is_strict_match(hop, node) if {
@@ -279,7 +301,7 @@ is_strict_match(hop, node) if {
 	target := object.get(hop, "target_id", "")
 	target != ""
 	some local_id in object.get(node, "node_eids", [])
-	is_same_node(target, local_id)
+	strict_target_matches_peer(target, local_id)
 }
 
 is_strict_match(hop, node) if {
@@ -388,7 +410,12 @@ is_trapped_alias_hop(hop, _node) if {
 
 # Dire Wolf Rule 6.1(b): packet originated from our own station.
 is_own_packet(bundle, node) if {
-	bundle.primary.source == node.local_eid
+	is_same_node(bundle.primary.source, node.local_eid)
+}
+
+is_own_packet(bundle, node) if {
+	some local_id in object.get(node, "node_eids", [])
+	is_same_node(bundle.primary.source, local_id)
 }
 
 is_own_packet(bundle, node) if {
