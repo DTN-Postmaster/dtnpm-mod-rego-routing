@@ -1538,3 +1538,152 @@ fn local_service_destination_triggers_deliver_local_even_with_aprs_path_and_hop_
             .any(|m| m.operation == "MUTATE_APRS_STRICT")
     );
 }
+
+#[test]
+fn default_routing_aprs_exhausted_falls_back_to_spray_and_wait() {
+    let suite = PolicySuite::compile(PolicySources::default()).expect("compile default");
+    assert!(suite.has_custom_decide());
+
+    let node = serde_json::json!({
+        "local_eid": "dtn://statc/",
+        "node_eids": ["dtn://statc/"],
+        "callsign": "STATC",
+        "blacklist_sources": [],
+        "supported_aliases": ["TCPCL", "VHF"],
+        "trapped_aliases": [],
+    });
+
+    // 1. Active APRS strict hop alongside Spray-and-Wait (L=8) -> APRS strict hop wins (retain=false)
+    let dec_aprs = suite
+        .evaluate_rib_decide(&serde_json::json!({
+            "bundle": {
+                "source": "dtn://stata/app",
+                "destination": "dtn://state/files",
+                "aprs_strict_next_hop": "dtn://statd/",
+                "spray_quota": 8,
+                "treb_visited_nodes": [],
+                "delivered_peers": [],
+            },
+            "peers": [
+                { "peer_eid": "dtn://statr/" },
+                { "peer_eid": "dtn://statd/" }
+            ],
+            "node": node,
+        }))
+        .expect("eval aprs")
+        .expect("Some(decide)");
+    assert_eq!(dec_aprs.action, "FORWARD");
+    assert_eq!(dec_aprs.next_hop.as_deref(), Some("dtn://statd/"));
+    assert_eq!(dec_aprs.retain, Some(false));
+
+    // 2. Exhausted APRS path (aprs_strict_next_hop: null) + L=8 -> Spray-and-Wait takes over (retain=true),
+    //    skipping previous_node, treb_visited_nodes, and delivered_peers.
+    let dec_snw = suite
+        .evaluate_rib_decide(&serde_json::json!({
+            "bundle": {
+                "source": "dtn://stata/app",
+                "destination": "dtn://state/files",
+                "aprs_strict_next_hop": null,
+                "spray_quota": 8,
+                "previous_node": "dtn://statb/",
+                "treb_visited_nodes": ["dtn://stata/", "dtn://statb/"],
+                "delivered_peers": ["dtn://statd1/"],
+            },
+            "peers": [
+                { "peer_eid": "dtn://statb/" },
+                { "peer_eid": "dtn://statd1/" },
+                { "peer_eid": "dtn://statd2/" }
+            ],
+            "node": node,
+        }))
+        .expect("eval exhausted aprs -> snw")
+        .expect("Some(decide)");
+    assert_eq!(dec_snw.action, "FORWARD");
+    assert_eq!(dec_snw.next_hop.as_deref(), Some("dtn://statd2/"));
+    assert_eq!(dec_snw.retain, Some(true));
+
+    // 3. Exhausted APRS path + Wait phase (L=1) -> WAIT when destination is offline,
+    //    then direct FORWARD (retain=false) once destination connects.
+    let dec_wait = suite
+        .evaluate_rib_decide(&serde_json::json!({
+            "bundle": {
+                "source": "dtn://stata/app",
+                "destination": "dtn://state/files",
+                "aprs_strict_next_hop": null,
+                "spray_quota": 1,
+                "treb_visited_nodes": ["dtn://stata/", "dtn://statb/", "dtn://statc/"],
+                "delivered_peers": [],
+            },
+            "peers": [
+                { "peer_eid": "dtn://statd2/" }
+            ],
+            "node": node,
+        }))
+        .expect("eval exhausted aprs wait")
+        .expect("Some(decide)");
+    assert_eq!(dec_wait.action, "WAIT");
+
+    let dec_direct = suite
+        .evaluate_rib_decide(&serde_json::json!({
+            "bundle": {
+                "source": "dtn://stata/app",
+                "destination": "dtn://state/files",
+                "aprs_strict_next_hop": null,
+                "spray_quota": 1,
+                "treb_visited_nodes": ["dtn://stata/", "dtn://statb/", "dtn://statc/"],
+                "delivered_peers": [],
+            },
+            "peers": [
+                { "peer_eid": "dtn://statd2/" },
+                { "peer_eid": "dtn://state/" }
+            ],
+            "node": node,
+        }))
+        .expect("eval exhausted aprs direct")
+        .expect("Some(decide)");
+    assert_eq!(dec_direct.action, "FORWARD");
+    assert_eq!(dec_direct.next_hop.as_deref(), Some("dtn://state/"));
+    assert_eq!(dec_direct.retain, Some(false));
+
+    // 4. Active APRS alias confines forwarding (WAIT if no matching CLA peer),
+    //    whereas once alias is exhausted (null), Spray-and-Wait takes over (retain=true).
+    let dec_alias_wait = suite
+        .evaluate_rib_decide(&serde_json::json!({
+            "bundle": {
+                "source": "dtn://stata/app",
+                "destination": "dtn://state/files",
+                "aprs_active_alias": "VHF",
+                "spray_quota": 8,
+                "treb_visited_nodes": [],
+                "delivered_peers": [],
+            },
+            "peers": [
+                { "peer_eid": "dtn://statd2/", "cla_aliases": ["TCPCL"] }
+            ],
+            "node": node,
+        }))
+        .expect("eval active alias wait")
+        .expect("Some(decide)");
+    assert_eq!(dec_alias_wait.action, "WAIT");
+
+    let dec_alias_done = suite
+        .evaluate_rib_decide(&serde_json::json!({
+            "bundle": {
+                "source": "dtn://stata/app",
+                "destination": "dtn://state/files",
+                "aprs_active_alias": null,
+                "spray_quota": 8,
+                "treb_visited_nodes": [],
+                "delivered_peers": [],
+            },
+            "peers": [
+                { "peer_eid": "dtn://statd2/", "cla_aliases": ["TCPCL"] }
+            ],
+            "node": node,
+        }))
+        .expect("eval exhausted alias -> snw")
+        .expect("Some(decide)");
+    assert_eq!(dec_alias_done.action, "FORWARD");
+    assert_eq!(dec_alias_done.next_hop.as_deref(), Some("dtn://statd2/"));
+    assert_eq!(dec_alias_done.retain, Some(true));
+}

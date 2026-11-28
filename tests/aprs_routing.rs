@@ -1049,3 +1049,194 @@ async fn aprs_strict_path_targeting_final_destination_delivers_to_local_service(
         assert_eq!(payload, b"ping-aprs");
     }
 }
+
+async fn start_default_rib_node(
+    callsign: &str,
+    node_id_str: &str,
+) -> (Arc<Bpa>, Arc<RegoRoutingModule>) {
+    let node_id: NodeId = node_id_str.parse().expect("valid node id");
+    let cfg = RegoRoutingConfig {
+        local_eid: node_id_str.to_string(),
+        node_eids: vec![node_id_str.to_string()],
+        callsign: Some(callsign.to_string()),
+        record_treb: true,
+        custom_routing_rego: None,
+        ..Default::default()
+    };
+    let module = Arc::new(RegoRoutingModule::with_config(cfg).expect("rego module"));
+    let engine = module.engine().clone();
+    let bpa = Arc::new(
+        Bpa::builder()
+            .status_reports(false)
+            .node_ids([node_id].as_slice().try_into().expect("node ids"))
+            .poll_channel_depth(NonZeroU64::new(16).expect("nz").try_into().expect("nz"))
+            .add_filters(build_filter_pack(module.engine().clone()))
+            .routing_agent("rego_routing".to_string(), module.routing_agent().clone())
+            .rib(move |default_rib| Arc::new(RegoRib::new(default_rib, engine)))
+            .build()
+            .await
+            .expect("default rib bpa build"),
+    );
+    bpa.start(false).await;
+    (bpa, module)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_routing_aprs_directed_then_spray_and_wait_branching_discovery() {
+    let (bpa_a, mod_a) = start_default_rib_node("STATA", "dtn://stata/").await;
+    let (bpa_b, mod_b) = start_default_rib_node("STATB", "dtn://statb/").await;
+    let (bpa_c, mod_c) = start_default_rib_node("STATC", "dtn://statc/").await;
+    let (bpa_d1, mod_d1) = start_default_rib_node("STATD1", "dtn://statd1/").await;
+    let (bpa_d2, mod_d2) = start_default_rib_node("STATD2", "dtn://statd2/").await;
+    let (bpa_e, _mod_e) = start_default_rib_node("STATE", "dtn://state/").await;
+    let (bpa_f, _mod_f) = start_default_rib_node("STATF", "dtn://statf/").await;
+    let (bpa_x, _mod_x) = start_default_rib_node("STATX", "dtn://statx/").await;
+
+    let cla_a_in = register_inbound_cla(&bpa_a, "cla_a_in").await;
+    let cla_b_in = register_inbound_cla(&bpa_b, "cla_b_in").await;
+    let cla_c_in = register_inbound_cla(&bpa_c, "cla_c_in").await;
+    let cla_d1_in = register_inbound_cla(&bpa_d1, "cla_d1_in").await;
+    let cla_d2_in = register_inbound_cla(&bpa_d2, "cla_d2_in").await;
+    let cla_e_in = register_inbound_cla(&bpa_e, "cla_e_in").await;
+
+    let mut rx_a_to_b =
+        connect_observed_outbound_peer(&bpa_a, &mod_a, "a_to_b", "dtn://statb/").await;
+    let mut rx_b_to_x =
+        connect_observed_outbound_peer(&bpa_b, &mod_b, "b_to_x", "dtn://statx/").await;
+    let mut rx_b_to_c =
+        connect_observed_outbound_peer(&bpa_b, &mod_b, "b_to_c", "dtn://statc/").await;
+    let mut rx_c_to_d1 =
+        connect_observed_outbound_peer(&bpa_c, &mod_c, "c_to_d1", "dtn://statd1/").await;
+    let mut rx_c_to_d2 =
+        connect_observed_outbound_peer(&bpa_c, &mod_c, "c_to_d2", "dtn://statd2/").await;
+    let mut rx_d1_to_f =
+        connect_observed_outbound_peer(&bpa_d1, &mod_d1, "d1_to_f", "dtn://statf/").await;
+    let mut rx_d2_to_e =
+        connect_observed_outbound_peer(&bpa_d2, &mod_d2, "d2_to_e", "dtn://state/").await;
+
+    let (delivered_tx, mut delivered_rx) = channel(4);
+    bpa_e
+        .register_service(
+            ServiceId::Dtn("files".into()),
+            Arc::new(MockFileService {
+                sink: Once::new(),
+                delivered_tx,
+            }),
+        )
+        .await
+        .expect("register files on STATE");
+
+    // Inject bundle at STATA with APRS path "STATB,STATC" and Spray-and-Wait L=8.
+    let builder = Builder::new(
+        "dtn://stata/app".parse().expect("src"),
+        "dtn://state/files".parse().expect("dst"),
+    )
+    .with_payload(b"directed-aprs-then-snw".as_slice().into());
+    let builder = apply_routing_extensions(builder, Some(10), Some("STATB,STATC"), Some(8))
+        .expect("apply extensions");
+    let (_bundle, raw_bundle) = builder.build(CreationTimestamp::now()).expect("build");
+    dispatch_bundle(&cla_a_in, None, Bytes::from(raw_bundle.into_vec())).await;
+
+    // 1. STATA -> STATB: APRS strict hop keeps full L=8.
+    let at_b = timeout(Duration::from_secs(5), rx_a_to_b.recv())
+        .await
+        .expect("STATA -> STATB timeout")
+        .expect("rx_a_to_b closed");
+    let parsed_b = parse(at_b.clone()).expect("parse at B");
+    let ext_b = extract_routing_extensions(&parsed_b.bundle, &parsed_b.data);
+    assert_eq!(ext_b.spray_permit, Some(8));
+    assert_eq!(ext_b.aprs_path_formatted.as_deref(), Some("STATB,STATC"));
+    dispatch_bundle(&cla_b_in, Some("dtn://stata/"), at_b).await;
+
+    // 2. STATB -> STATC: APRS strict hop wins without spraying to STATX; L=8 preserved.
+    let at_c = timeout(Duration::from_secs(5), rx_b_to_c.recv())
+        .await
+        .expect("STATB -> STATC timeout")
+        .expect("rx_b_to_c closed");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        rx_b_to_x.try_recv().is_err(),
+        "STATB must follow APRS strict hop STATC without spraying to STATX"
+    );
+    let parsed_c = parse(at_c.clone()).expect("parse at C");
+    let ext_c = extract_routing_extensions(&parsed_c.bundle, &parsed_c.data);
+    assert_eq!(ext_c.spray_permit, Some(8));
+    assert_eq!(ext_c.aprs_path_formatted.as_deref(), Some("STATB*,STATC"));
+    dispatch_bundle(&cla_c_in, Some("dtn://statb/"), at_c).await;
+
+    // 3. STATC exhausts APRS ("STATB*,STATC*") and hands over to binary SnW (L=8 -> 4/4 -> 2/2).
+    let at_d1 = timeout(Duration::from_secs(5), rx_c_to_d1.recv())
+        .await
+        .expect("STATC -> STATD1 timeout")
+        .expect("rx_c_to_d1 closed");
+    let at_d2 = timeout(Duration::from_secs(5), rx_c_to_d2.recv())
+        .await
+        .expect("STATC -> STATD2 timeout")
+        .expect("rx_c_to_d2 closed");
+
+    let parsed_d1 = parse(at_d1.clone()).expect("parse at D1");
+    let ext_d1 = extract_routing_extensions(&parsed_d1.bundle, &parsed_d1.data);
+    assert_eq!(ext_d1.aprs_path_formatted.as_deref(), Some("STATB*,STATC*"));
+    let q_d1 = ext_d1.spray_permit.expect("spray_permit at D1");
+
+    let parsed_d2 = parse(at_d2.clone()).expect("parse at D2");
+    let ext_d2 = extract_routing_extensions(&parsed_d2.bundle, &parsed_d2.data);
+    assert_eq!(ext_d2.aprs_path_formatted.as_deref(), Some("STATB*,STATC*"));
+    let q_d2 = ext_d2.spray_permit.expect("spray_permit at D2");
+
+    let mut split_quotas = [q_d1, q_d2];
+    split_quotas.sort_unstable();
+    assert_eq!(
+        split_quotas,
+        [2, 4],
+        "expected binary SnW split from L=8 across STATD1 and STATD2"
+    );
+
+    // 4. STATD1 continues binary SnW forwarding toward STATF on the exhausted-APRS bundle.
+    dispatch_bundle(&cla_d1_in, Some("dtn://statc/"), at_d1).await;
+    let at_f = timeout(Duration::from_secs(5), rx_d1_to_f.recv())
+        .await
+        .expect("STATD1 -> STATF timeout")
+        .expect("rx_d1_to_f closed");
+    let parsed_f = parse(at_f).expect("parse at F");
+    let ext_f = extract_routing_extensions(&parsed_f.bundle, &parsed_f.data);
+    assert_eq!(ext_f.aprs_path_formatted.as_deref(), Some("STATB*,STATC*"));
+    assert_eq!(ext_f.spray_permit, Some(q_d1 / 2));
+
+    // 5. STATD2 directly delivers to STATE without splitting q_d2.
+    dispatch_bundle(&cla_d2_in, Some("dtn://statc/"), at_d2).await;
+    let at_e = timeout(Duration::from_secs(5), rx_d2_to_e.recv())
+        .await
+        .expect("STATD2 -> STATE timeout")
+        .expect("rx_d2_to_e closed");
+    dispatch_bundle(&cla_e_in, Some("dtn://statd2/"), at_e).await;
+
+    let delivered = timeout(Duration::from_secs(5), delivered_rx.recv())
+        .await
+        .expect("STATE delivery timeout")
+        .expect("delivered_rx closed");
+    let parsed_e = parse(delivered).expect("parse delivered at STATE");
+    let ext_e = extract_routing_extensions(&parsed_e.bundle, &parsed_e.data);
+    assert_eq!(ext_e.aprs_path_formatted.as_deref(), Some("STATB*,STATC*"));
+    assert_eq!(ext_e.spray_permit, Some(q_d2));
+    let treb_e = ext_e.treb.expect("TREB at STATE");
+    let visited: Vec<&str> = treb_e.hops.iter().map(|h| h.node_eid.as_str()).collect();
+    assert_eq!(
+        visited,
+        vec![
+            "dtn://stata/",
+            "dtn://statb/",
+            "dtn://statc/",
+            "dtn://statd2/"
+        ]
+    );
+
+    bpa_a.shutdown().await;
+    bpa_b.shutdown().await;
+    bpa_c.shutdown().await;
+    bpa_d1.shutdown().await;
+    bpa_d2.shutdown().await;
+    bpa_e.shutdown().await;
+    bpa_f.shutdown().await;
+    bpa_x.shutdown().await;
+}

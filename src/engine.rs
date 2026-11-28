@@ -208,6 +208,17 @@ impl BoundedSeenCache {
         self.set.contains(key)
     }
 
+    fn remove(&mut self, key: &str) -> bool {
+        if self.set.remove(key) {
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     fn snapshot(&self) -> Vec<String> {
         self.order.iter().cloned().collect()
     }
@@ -309,6 +320,7 @@ struct RegoRoutingState {
     spray_tracker: BoundedSprayTracker,
     delivered_peers: BoundedDeliveredPeers,
     delivered_local: BoundedSeenCache,
+    pending_retained_wake: BoundedSeenCache,
     decision_log: VecDeque<DecisionAuditEntry>,
     next_audit_id: u64,
     route_tx: Option<tokio::sync::mpsc::Sender<DynamicRouteCommand>>,
@@ -373,6 +385,7 @@ impl RegoRoutingEngine {
                 spray_tracker: BoundedSprayTracker::new(spray_cap),
                 delivered_peers: BoundedDeliveredPeers::new(seen_cap),
                 delivered_local: BoundedSeenCache::new(spray_cap),
+                pending_retained_wake: BoundedSeenCache::new(seen_cap),
                 decision_log: VecDeque::new(),
                 next_audit_id: 1,
                 route_tx: None,
@@ -1388,6 +1401,7 @@ impl RegoRoutingEngine {
                 }
             }
             let rib_notify = if (newly_delivered && is_retained_mode) || persist_quota.is_some() {
+                guard.pending_retained_wake.insert(canonical_id.clone());
                 Some(guard.bump_policy_version().1)
             } else {
                 None
@@ -1470,6 +1484,21 @@ impl dtnpm_core::cla_observer::PeerObserver for RegoRoutingEngine {
     fn on_peer_down(&self, cla_name: &str, addr: &ClaAddress) {
         self.remove_peers(cla_name, &addr.to_string());
     }
+
+    fn on_transfer_completed(&self, bundle_id: &hardy_bpv7::bundle::Id) {
+        let key = canonical_bundle_id_key(bundle_id);
+        let rib_notify = {
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            if guard.pending_retained_wake.remove(&key) {
+                Some(guard.bump_policy_version().1)
+            } else {
+                None
+            }
+        };
+        if let Some(notify) = rib_notify {
+            notify.notify_one();
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1535,16 +1564,16 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Builds canonical deduplication identifier `<source>@<time>#<seq>` from a [`hardy_bpv7::bundle::Id`].
+pub fn canonical_bundle_id_key(id: &hardy_bpv7::bundle::Id) -> String {
+    let time_ms = id.timestamp.creation_time().map_or(0, |t| t.millisecs());
+    let seq = id.timestamp.sequence_number();
+    format!("{}@{time_ms}#{seq}", id.source)
+}
+
 /// Builds canonical deduplication identifier `<source>@<time>#<seq>`.
 pub fn canonical_bundle_key(bundle: &Bundle) -> String {
-    let time_ms = bundle
-        .primary
-        .id
-        .timestamp
-        .creation_time()
-        .map_or(0, |t| t.millisecs());
-    let seq = bundle.primary.id.timestamp.sequence_number();
-    format!("{}@{time_ms}#{seq}", bundle.primary.id.source)
+    canonical_bundle_id_key(&bundle.primary.id)
 }
 
 fn read_block_bytes<'a>(reader: &'a dyn Reader<'a>, block_num: u64) -> Option<Vec<u8>> {
