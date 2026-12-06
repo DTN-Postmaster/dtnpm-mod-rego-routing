@@ -350,13 +350,43 @@ impl RegoRoutingState {
     }
 }
 
+struct HeardCacheState {
+    store: Option<Arc<dtnpm_core::heard_store::HeardStore>>,
+    version: u64,
+    refreshed_at: std::time::Instant,
+    obs: Arc<Vec<dtnpm_core::heard_store::HeardObservation>>,
+    json_epoch_sec: i64,
+    json: Arc<Vec<serde_json::Value>>,
+}
+
+impl HeardCacheState {
+    fn empty() -> Self {
+        Self {
+            store: None,
+            version: 0,
+            refreshed_at: std::time::Instant::now(),
+            obs: Arc::new(Vec::new()),
+            json_epoch_sec: -1,
+            json: Arc::new(Vec::new()),
+        }
+    }
+}
+
+/// Snapshot of node-level Atlas metadata from [`RegoRoutingEngine`].
+#[derive(Debug, Clone)]
+pub struct RegoAtlasSnapshot {
+    pub is_digipeater: bool,
+    pub supported_aliases: Vec<String>,
+    pub trapped_aliases: Vec<String>,
+    pub groups: Vec<dtnpm_core::atlas::AtlasGroupSummary>,
+}
+
 /// Thread-safe facade used concurrently by Hardy BPA pipeline filters and the REST API.
 #[derive(Clone)]
 pub struct RegoRoutingEngine {
     state: Arc<RwLock<RegoRoutingState>>,
     working_store: Arc<RwLock<Option<WorkingStateStore>>>,
-    heard_store: Arc<RwLock<Option<Arc<dtnpm_core::heard_store::HeardStore>>>>,
-    heard_cache: Arc<RwLock<(u64, Vec<dtnpm_core::heard_store::HeardObservation>)>>,
+    heard_cache: Arc<RwLock<HeardCacheState>>,
 }
 
 impl std::fmt::Debug for RegoRoutingEngine {
@@ -399,34 +429,66 @@ impl RegoRoutingEngine {
                 policy_version: Arc::new(AtomicU64::new(0)),
             })),
             working_store: Arc::new(RwLock::new(None)),
-            heard_store: Arc::new(RwLock::new(None)),
-            heard_cache: Arc::new(RwLock::new((0, Vec::new()))),
+            heard_cache: Arc::new(RwLock::new(HeardCacheState::empty())),
         })
     }
 
     /// Attaches a [`dtnpm_core::heard_store::HeardStore`] so `input.heard` is
     /// exposed to `dtn.routing` and `dtn.egress` Rego rules.
     pub fn set_heard_store(&self, store: Arc<dtnpm_core::heard_store::HeardStore>) {
-        if let Ok(mut guard) = self.heard_store.write() {
-            *guard = Some(store);
-        }
-        if let Ok(mut cache) = self.heard_cache.write() {
-            cache.0 = 0;
-        }
+        let mut guard = self.heard_cache.write().unwrap_or_else(|e| e.into_inner());
+        *guard = HeardCacheState {
+            store: Some(store),
+            version: 0,
+            refreshed_at: std::time::Instant::now(),
+            obs: Arc::new(Vec::new()),
+            json_epoch_sec: -1,
+            json: Arc::new(Vec::new()),
+        };
+    }
+
+    /// Returns whether this node acts as an APRS digipeater.
+    #[must_use]
+    pub fn is_digipeater(&self) -> bool {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard.config.is_digipeater
+    }
+
+    /// Returns effective supported APRS aliases.
+    #[must_use]
+    pub fn supported_aliases(&self) -> Vec<String> {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        effective_supported_aliases(&guard.config, &guard.cla_aliases, &guard.group_members)
+    }
+
+    /// Returns trapped APRS aliases.
+    #[must_use]
+    pub fn trapped_aliases(&self) -> Vec<String> {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        guard.config.trapped_aliases.clone()
+    }
+
+    /// Returns sorted ANSRVR group summaries.
+    #[must_use]
+    pub fn ansrvr_groups(&self) -> Vec<dtnpm_core::atlas::AtlasGroupSummary> {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut groups: Vec<dtnpm_core::atlas::AtlasGroupSummary> = guard
+            .group_members
+            .iter()
+            .map(|(name, members)| dtnpm_core::atlas::AtlasGroupSummary {
+                name: name.clone(),
+                member_count: members.len(),
+            })
+            .collect();
+        groups.sort_by(|a, b| a.name.cmp(&b.name));
+        groups
     }
 
     /// Returns a snapshot of node-level Atlas metadata from this engine.
     #[must_use]
-    pub fn atlas_snapshot(
-        &self,
-    ) -> (
-        bool,
-        Vec<String>,
-        Vec<String>,
-        Vec<dtnpm_core::atlas::AtlasGroupSummary>,
-    ) {
+    pub fn atlas_snapshot(&self) -> RegoAtlasSnapshot {
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let supported =
+        let supported_aliases =
             effective_supported_aliases(&guard.config, &guard.cla_aliases, &guard.group_members);
         let mut groups: Vec<dtnpm_core::atlas::AtlasGroupSummary> = guard
             .group_members
@@ -437,60 +499,94 @@ impl RegoRoutingEngine {
             })
             .collect();
         groups.sort_by(|a, b| a.name.cmp(&b.name));
-        (
-            guard.config.is_digipeater,
-            supported,
-            guard.config.trapped_aliases.clone(),
+        RegoAtlasSnapshot {
+            is_digipeater: guard.config.is_digipeater,
+            supported_aliases,
+            trapped_aliases: guard.config.trapped_aliases.clone(),
             groups,
-        )
+        }
     }
 
-    fn heard_json(&self) -> Vec<serde_json::Value> {
-        let store = match self.heard_store.read() {
-            Ok(g) => g.clone(),
-            Err(_) => return Vec::new(),
-        };
-        let Some(store) = store else {
-            return Vec::new();
-        };
-        let ver = store.version();
-        let cached_obs = {
-            let needs_refresh = self.heard_cache.read().map(|c| c.0 != ver).unwrap_or(true);
-            if needs_refresh {
-                let fresh = store.list(None, None).unwrap_or_default();
-                if let Ok(mut w) = self.heard_cache.write() {
-                    *w = (ver, fresh.clone());
-                }
-                fresh
+    fn heard_json(&self) -> Arc<Vec<serde_json::Value>> {
+        const TTL_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+        let now_ms = dtnpm_core::heard_store::now_unix_ms();
+        let now_sec = now_ms / 1000;
+
+        let (store, cached_json) = {
+            let guard = self.heard_cache.read().unwrap_or_else(|e| e.into_inner());
+            let Some(ref store) = guard.store else {
+                return Arc::new(Vec::new());
+            };
+            let ver = store.version();
+            let stale_obs =
+                guard.version != ver || guard.refreshed_at.elapsed() >= TTL_REFRESH_INTERVAL;
+            let cached = if !stale_obs && guard.json_epoch_sec == now_sec {
+                Some(Arc::clone(&guard.json))
             } else {
-                self.heard_cache
-                    .read()
-                    .map(|c| c.1.clone())
-                    .unwrap_or_default()
-            }
+                None
+            };
+            (Arc::clone(store), cached)
         };
 
-        let now_ms = dtnpm_core::heard_store::now_unix_ms();
-        cached_obs
-            .into_iter()
-            .map(|h| {
-                let age_sec = u64::try_from((now_ms - h.last_seen_ms).max(0) / 1000).unwrap_or(0);
-                serde_json::json!({
-                    "callsign": h.callsign,
-                    "node_id": h.node_id,
-                    "cla_name": h.cla_name,
-                    "cla_type": h.cla_type,
-                    "source": h.source.as_str(),
-                    "verified": h.verified,
-                    "age_sec": age_sec,
-                    "snr_db": h.snr_db,
-                    "freq_hz": h.freq_hz,
-                    "bw_hz": h.bw_hz,
-                    "grid": h.grid,
-                    "heard_count": h.heard_count,
+        if let Some(json) = cached_json {
+            return json;
+        }
+
+        let mut guard = self.heard_cache.write().unwrap_or_else(|e| e.into_inner());
+        // Re-check that the store wasn't swapped while upgrading lock.
+        if !guard.store.as_ref().is_some_and(|s| Arc::ptr_eq(s, &store)) {
+            return Arc::clone(&guard.json);
+        }
+
+        let ver = store.version();
+        let stale_obs =
+            guard.version != ver || guard.refreshed_at.elapsed() >= TTL_REFRESH_INTERVAL;
+        if stale_obs {
+            match store.list(None, None) {
+                Ok(fresh) => {
+                    guard.obs = Arc::new(fresh);
+                    guard.version = ver;
+                    guard.refreshed_at = std::time::Instant::now();
+                    guard.json_epoch_sec = -1;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "RegoRoutingEngine: HeardStore::list failed ({e}); keeping cached heard list"
+                    );
+                }
+            }
+        }
+
+        if guard.json_epoch_sec != now_sec {
+            let built: Vec<serde_json::Value> = guard
+                .obs
+                .iter()
+                .map(|h| {
+                    let age_sec =
+                        u64::try_from(now_ms.saturating_sub(h.last_seen_ms).max(0) / 1000)
+                            .unwrap_or(0);
+                    serde_json::json!({
+                        "callsign": h.callsign,
+                        "node_id": h.node_id,
+                        "cla_name": h.cla_name,
+                        "cla_type": h.cla_type,
+                        "source": h.source.as_str(),
+                        "verified": h.verified,
+                        "age_sec": age_sec,
+                        "snr_db": h.snr_db.filter(|v| v.is_finite()),
+                        "freq_hz": h.freq_hz,
+                        "bw_hz": h.bw_hz,
+                        "grid": h.grid,
+                        "mode": h.mode,
+                        "heard_count": h.heard_count,
+                    })
                 })
-            })
-            .collect()
+                .collect();
+            guard.json = Arc::new(built);
+            guard.json_epoch_sec = now_sec;
+        }
+
+        Arc::clone(&guard.json)
     }
 
     /// Attaches a persistent [`WorkingStateStore`] and hydrates in-memory caches
@@ -750,6 +846,7 @@ impl RegoRoutingEngine {
         let input = serde_json::json!({
             "node": build_routing_node_json(&config, &blacklist_sources, &supported_aliases, &group_members),
             "peers": peers,
+            "heard": self.heard_json(),
             "current_dtn_time_ms": DtnTime::now().millisecs(),
         });
 
@@ -2090,5 +2187,33 @@ decision := {"action": "SKIP", "reason": "unverified_rf"} if {
             .unwrap();
         assert_eq!(egress_dec.action, "SKIP");
         assert_eq!(egress_dec.reason, "unverified_rf");
+    }
+
+    #[test]
+    fn test_input_heard_in_routing_table_with_mode() {
+        use dtnpm_core::heard_store::{HeardObservation, HeardSource, HeardStore};
+        let mut cfg = RegoRoutingConfig::default();
+        cfg.custom_routing_rego = Some(
+            r#"package dtn.routing
+import rego.v1
+
+routes contains r if {
+    some h in input.heard
+    h.mode == "DATAC16"
+    r := {"pattern": "dtn://beacon/**", "action": "via", "next_hop": sprintf("dtn://%s/", [lower(h.callsign)]), "priority": 10}
+}
+"#
+            .to_string(),
+        );
+        let engine = RegoRoutingEngine::new(cfg).unwrap();
+        let store = Arc::new(HeardStore::open_in_memory(32, 3600).unwrap());
+        let mut obs = HeardObservation::new("K6ORJ", "merc_hf", "mercury-arq", HeardSource::Beacon);
+        obs.mode = Some("DATAC16".to_string());
+        store.record(obs).unwrap();
+        engine.set_heard_store(store);
+
+        let routes = engine.evaluate_routing_table().unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].next_hop.as_deref(), Some("dtn://k6orj/"));
     }
 }

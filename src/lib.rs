@@ -27,8 +27,8 @@ pub use ansrvr::{
     AnsrvrSubscription, parse_ansrvr_command, validate_group_name,
 };
 pub use engine::{
-    BlacklistEntry, DecisionAuditEntry, DynamicRouteCommand, NeighborPeer, RegoRoutingConfig,
-    RegoRoutingEngine,
+    BlacklistEntry, DecisionAuditEntry, DynamicRouteCommand, NeighborPeer, RegoAtlasSnapshot,
+    RegoRoutingConfig, RegoRoutingEngine,
 };
 pub use error::RegoRoutingError;
 pub use filter::{
@@ -57,19 +57,19 @@ impl RegoAtlasProvider {
 
 impl dtnpm_core::atlas::AtlasRoutingProvider for RegoAtlasProvider {
     fn is_digipeater(&self) -> bool {
-        self.engine.atlas_snapshot().0
+        self.engine.is_digipeater()
     }
 
     fn supported_aliases(&self) -> Vec<String> {
-        self.engine.atlas_snapshot().1
+        self.engine.supported_aliases()
     }
 
     fn trapped_aliases(&self) -> Vec<String> {
-        self.engine.atlas_snapshot().2
+        self.engine.trapped_aliases()
     }
 
     fn ansrvr_groups(&self) -> Vec<dtnpm_core::atlas::AtlasGroupSummary> {
-        self.engine.atlas_snapshot().3
+        self.engine.ansrvr_groups()
     }
 }
 
