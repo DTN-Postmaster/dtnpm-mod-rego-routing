@@ -41,6 +41,38 @@ pub use working_state::{
     DECISION_LOG_SCHEMA_SQL, WORKING_STATE_SCHEMA_SQL, WorkingStateSnapshot, WorkingStateStore,
 };
 
+/// Adapter exposing [`RegoRoutingEngine`] (including synced ANSRVR groups) to
+/// [`dtnpm_core::atlas::AtlasDirectory`] without creating a crate dependency cycle.
+pub struct RegoAtlasProvider {
+    engine: Arc<RegoRoutingEngine>,
+}
+
+impl RegoAtlasProvider {
+    /// Creates a new [`RegoAtlasProvider`].
+    #[must_use]
+    pub fn new(engine: Arc<RegoRoutingEngine>) -> Self {
+        Self { engine }
+    }
+}
+
+impl dtnpm_core::atlas::AtlasRoutingProvider for RegoAtlasProvider {
+    fn is_digipeater(&self) -> bool {
+        self.engine.atlas_snapshot().0
+    }
+
+    fn supported_aliases(&self) -> Vec<String> {
+        self.engine.atlas_snapshot().1
+    }
+
+    fn trapped_aliases(&self) -> Vec<String> {
+        self.engine.atlas_snapshot().2
+    }
+
+    fn ansrvr_groups(&self) -> Vec<dtnpm_core::atlas::AtlasGroupSummary> {
+        self.engine.atlas_snapshot().3
+    }
+}
+
 use crate::routes::RegoRouteState;
 
 /// Initial SQLite schema executed on module registration/startup.

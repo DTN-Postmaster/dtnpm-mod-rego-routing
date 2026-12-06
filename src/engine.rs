@@ -355,6 +355,8 @@ impl RegoRoutingState {
 pub struct RegoRoutingEngine {
     state: Arc<RwLock<RegoRoutingState>>,
     working_store: Arc<RwLock<Option<WorkingStateStore>>>,
+    heard_store: Arc<RwLock<Option<Arc<dtnpm_core::heard_store::HeardStore>>>>,
+    heard_cache: Arc<RwLock<(u64, Vec<dtnpm_core::heard_store::HeardObservation>)>>,
 }
 
 impl std::fmt::Debug for RegoRoutingEngine {
@@ -397,7 +399,98 @@ impl RegoRoutingEngine {
                 policy_version: Arc::new(AtomicU64::new(0)),
             })),
             working_store: Arc::new(RwLock::new(None)),
+            heard_store: Arc::new(RwLock::new(None)),
+            heard_cache: Arc::new(RwLock::new((0, Vec::new()))),
         })
+    }
+
+    /// Attaches a [`dtnpm_core::heard_store::HeardStore`] so `input.heard` is
+    /// exposed to `dtn.routing` and `dtn.egress` Rego rules.
+    pub fn set_heard_store(&self, store: Arc<dtnpm_core::heard_store::HeardStore>) {
+        if let Ok(mut guard) = self.heard_store.write() {
+            *guard = Some(store);
+        }
+        if let Ok(mut cache) = self.heard_cache.write() {
+            cache.0 = 0;
+        }
+    }
+
+    /// Returns a snapshot of node-level Atlas metadata from this engine.
+    #[must_use]
+    pub fn atlas_snapshot(
+        &self,
+    ) -> (
+        bool,
+        Vec<String>,
+        Vec<String>,
+        Vec<dtnpm_core::atlas::AtlasGroupSummary>,
+    ) {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let supported =
+            effective_supported_aliases(&guard.config, &guard.cla_aliases, &guard.group_members);
+        let mut groups: Vec<dtnpm_core::atlas::AtlasGroupSummary> = guard
+            .group_members
+            .iter()
+            .map(|(name, members)| dtnpm_core::atlas::AtlasGroupSummary {
+                name: name.clone(),
+                member_count: members.len(),
+            })
+            .collect();
+        groups.sort_by(|a, b| a.name.cmp(&b.name));
+        (
+            guard.config.is_digipeater,
+            supported,
+            guard.config.trapped_aliases.clone(),
+            groups,
+        )
+    }
+
+    fn heard_json(&self) -> Vec<serde_json::Value> {
+        let store = match self.heard_store.read() {
+            Ok(g) => g.clone(),
+            Err(_) => return Vec::new(),
+        };
+        let Some(store) = store else {
+            return Vec::new();
+        };
+        let ver = store.version();
+        let cached_obs = {
+            let needs_refresh = self.heard_cache.read().map(|c| c.0 != ver).unwrap_or(true);
+            if needs_refresh {
+                let fresh = store.list(None, None).unwrap_or_default();
+                if let Ok(mut w) = self.heard_cache.write() {
+                    *w = (ver, fresh.clone());
+                }
+                fresh
+            } else {
+                self.heard_cache
+                    .read()
+                    .map(|c| c.1.clone())
+                    .unwrap_or_default()
+            }
+        };
+
+        let now_ms = dtnpm_core::heard_store::now_unix_ms();
+        cached_obs
+            .into_iter()
+            .map(|h| {
+                let age_sec = u64::try_from((now_ms - h.last_seen_ms).max(0) / 1000).unwrap_or(0);
+                serde_json::json!({
+                    "callsign": h.callsign,
+                    "node_id": h.node_id,
+                    "cla_name": h.cla_name,
+                    "cla_type": h.cla_type,
+                    "source": h.source.as_str(),
+                    "verified": h.verified,
+                    "age_sec": age_sec,
+                    "snr_db": h.snr_db,
+                    "freq_hz": h.freq_hz,
+                    "bw_hz": h.bw_hz,
+                    "grid": h.grid,
+                    "heard_count": h.heard_count,
+                })
+            })
+            .collect()
     }
 
     /// Attaches a persistent [`WorkingStateStore`] and hydrates in-memory caches
@@ -822,6 +915,7 @@ impl RegoRoutingEngine {
                 "spray_quota": spray_quota,
             },
             "peers": peers_json,
+            "heard": self.heard_json(),
             "node": build_routing_node_json(&config, &blacklist_sources, &supported_aliases, &group_members),
             "current_dtn_time_ms": DtnTime::now().millisecs(),
         });
@@ -1363,6 +1457,7 @@ impl RegoRoutingEngine {
                 "seen_cache": Vec::<String>::new(),
             },
             "current_dtn_time_ms": DtnTime::now().millisecs(),
+            "heard": self.heard_json(),
             "contact": {
                 "peer_eid": next_hop.to_string(),
                 "cla_type": "bpa",
@@ -1920,5 +2015,80 @@ mod tests {
                 "reserved_cla_aliases missing built-in tag '{builtin}': {reserved:?}"
             );
         }
+    }
+
+    #[test]
+    fn input_heard_is_exposed_to_routing_and_egress_rego() {
+        use dtnpm_core::heard_store::{HeardObservation, HeardSource, HeardStore};
+        use hardy_bpv7::builder::Builder;
+
+        let mut cfg = RegoRoutingConfig::default();
+        cfg.custom_routing_rego = Some(
+            r#"package dtn.routing
+import rego.v1
+
+default routes := []
+
+decide := {"action": "FORWARD", "next_hop": "dtn://statb/"} if {
+    some h in input.heard
+    h.callsign == "STATB"
+    h.snr_db > 5
+    h.age_sec < 600
+} else := {"action": "FALLBACK"}
+"#
+            .to_string(),
+        );
+        cfg.custom_egress_rego = Some(
+            r#"package dtn.egress
+import rego.v1
+
+decision := {"action": "SKIP", "reason": "unverified_rf"} if {
+    some h in input.heard
+    h.callsign == "STATB"
+    not h.verified
+} else := {"action": "CONTINUE", "reason": "ok"}
+"#
+            .to_string(),
+        );
+
+        let engine = RegoRoutingEngine::new(cfg).unwrap();
+        let store = Arc::new(HeardStore::open_in_memory(32, 3600).unwrap());
+        let mut obs = HeardObservation::new("STATB", "merc_hf", "mercury-arq", HeardSource::Beacon);
+        obs.snr_db = Some(8.5);
+        obs.verified = false;
+        store.record(obs).unwrap();
+        engine.set_heard_store(store);
+
+        let (bpv7_bundle, raw_bytes) = Builder::new(
+            "dtn://stata/app".parse().unwrap(),
+            "dtn://statc/app".parse().unwrap(),
+        )
+        .with_payload(std::borrow::Cow::Borrowed(b"ping"))
+        .build(hardy_bpv7::creation_timestamp::CreationTimestamp::now())
+        .unwrap();
+        let metadata = hardy_bpa::bundle::BundleMetadata::originated();
+        let bpa_bundle = hardy_bpa::bundle::Bundle {
+            bpv7: bpv7_bundle,
+            metadata: metadata.clone(),
+            status: hardy_bpa::bundle::BundleStatus::Waiting,
+        };
+
+        let rib_dec = engine
+            .evaluate_rib_decide(&bpa_bundle, &[("dtn://statb/".parse().unwrap(), 1)])
+            .unwrap()
+            .expect("custom decide");
+        assert_eq!(rib_dec.action, "FORWARD");
+        assert_eq!(rib_dec.next_hop.as_deref(), Some("dtn://statb/"));
+
+        let next_hop: Eid = "dtn://statb/".parse().unwrap();
+        let reader = hardy_bpv7::reader::PlainReader {
+            blocks: &bpa_bundle.bpv7.blocks,
+            source_data: &raw_bytes,
+        };
+        let egress_dec = engine
+            .evaluate_egress_bundle(&bpa_bundle.bpv7, &reader, &metadata, &next_hop)
+            .unwrap();
+        assert_eq!(egress_dec.action, "SKIP");
+        assert_eq!(egress_dec.reason, "unverified_rf");
     }
 }
