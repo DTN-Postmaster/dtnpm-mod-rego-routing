@@ -228,11 +228,10 @@ async fn spray_and_wait_quota_delivered_peers_and_seen_cache_survive_bpa_restart
     // --- Run 1: ingest L=4, spray to relay1 (tx=2, remaining L=2), then shut down ---
     {
         let internal_storage = InternalStorage::new_disk(&app_dir).expect("app storage 1");
-        let meta_store = Arc::new(SqliteStorage::new(
-            Some(db_dir.clone()),
-            Some("bundles.db".to_string()),
-            true,
-        ));
+        let meta_store = Arc::new(
+            SqliteStorage::new(Some(db_dir.clone()), Some("bundles.db".to_string()), true)
+                .expect("sqlite metadata storage"),
+        );
         let bundle_store = Arc::new(LocalDiskStorage::new(
             Some(payload_dir.clone()),
             Some(false),
@@ -293,11 +292,10 @@ async fn spray_and_wait_quota_delivered_peers_and_seen_cache_survive_bpa_restart
     // --- Run 2: fresh BPA & RegoRoutingModule on same disk storage ---
     {
         let internal_storage = InternalStorage::new_disk(&app_dir).expect("app storage 2");
-        let meta_store = Arc::new(SqliteStorage::new(
-            Some(db_dir.clone()),
-            Some("bundles.db".to_string()),
-            true,
-        ));
+        let meta_store = Arc::new(
+            SqliteStorage::new(Some(db_dir.clone()), Some("bundles.db".to_string()), true)
+                .expect("sqlite metadata storage"),
+        );
         let bundle_store = Arc::new(LocalDiskStorage::new(
             Some(payload_dir.clone()),
             Some(false),
@@ -423,11 +421,10 @@ async fn aprs_strict_path_parked_bundle_survives_bpa_restart_with_default_routin
     // --- Run 1: STATC offline, default routing.rego (has_custom_decide == false) -> bundle parks in Waiting ---
     {
         let internal_storage = InternalStorage::new_disk(&app_dir).expect("app storage 1");
-        let meta_store = Arc::new(SqliteStorage::new(
-            Some(db_dir.clone()),
-            Some("bundles.db".to_string()),
-            true,
-        ));
+        let meta_store = Arc::new(
+            SqliteStorage::new(Some(db_dir.clone()), Some("bundles.db".to_string()), true)
+                .expect("sqlite metadata storage"),
+        );
         let bundle_store = Arc::new(LocalDiskStorage::new(
             Some(payload_dir.clone()),
             Some(false),
@@ -484,11 +481,10 @@ async fn aprs_strict_path_parked_bundle_survives_bpa_restart_with_default_routin
     // --- Run 2: fresh BPA + empty RegoRoutingAgent dynamic Via table, STATC connects -> forwards! ---
     {
         let internal_storage = InternalStorage::new_disk(&app_dir).expect("app storage 2");
-        let meta_store = Arc::new(SqliteStorage::new(
-            Some(db_dir.clone()),
-            Some("bundles.db".to_string()),
-            true,
-        ));
+        let meta_store = Arc::new(
+            SqliteStorage::new(Some(db_dir.clone()), Some("bundles.db".to_string()), true)
+                .expect("sqlite metadata storage"),
+        );
         let bundle_store = Arc::new(LocalDiskStorage::new(
             Some(payload_dir.clone()),
             Some(false),
