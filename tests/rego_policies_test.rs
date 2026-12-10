@@ -1687,3 +1687,34 @@ fn default_routing_aprs_exhausted_falls_back_to_spray_and_wait() {
     assert_eq!(dec_alias_done.next_hop.as_deref(), Some("dtn://statd2/"));
     assert_eq!(dec_alias_done.retain, Some(true));
 }
+
+#[test]
+fn recovered_hop_limit_only_drops_when_already_reached() {
+    let suite = PolicySuite::compile(PolicySources::default()).expect("compile");
+    let node = base_node();
+
+    // Recovered bundle already had its hop_count incremented on original arrival (4 < 5): must ACCEPT without mutating.
+    let accept_input = serde_json::json!({
+        "bundle": base_bundle("dtn://src/1", "dtn://remote/1", vec![
+            serde_json::json!({ "block_type": 10, "hop_count": 4, "hop_limit": 5 })
+        ]),
+        "node": node,
+        "is_recovered": true,
+        "current_dtn_time_ms": 2000,
+    });
+    let accept_dec = suite.evaluate_ingress(&accept_input).expect("eval");
+    assert_eq!(accept_dec.action, "ACCEPT");
+    assert!(accept_dec.mutations.is_empty());
+
+    // Recovered bundle whose hop_count already reached hop_limit (5 >= 5): must DROP.
+    let drop_input = serde_json::json!({
+        "bundle": base_bundle("dtn://src/1", "dtn://remote/1", vec![
+            serde_json::json!({ "block_type": 10, "hop_count": 5, "hop_limit": 5 })
+        ]),
+        "node": node,
+        "is_recovered": true,
+        "current_dtn_time_ms": 2000,
+    });
+    let drop_dec = suite.evaluate_ingress(&drop_input).expect("eval");
+    assert_eq!(drop_dec.action, "DROP");
+}

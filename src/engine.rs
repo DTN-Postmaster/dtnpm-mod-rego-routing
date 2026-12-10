@@ -1247,7 +1247,8 @@ impl RegoRoutingEngine {
         metadata: &BundleMetadata,
         commit_state: bool,
     ) -> Result<RegoDecision, RegoRoutingError> {
-        let (suite, config, blacklist_sources, seen_snapshot, supported_aliases) = {
+        let is_recovered = matches!(metadata.origin(), hardy_bpa::bundle::Origin::Recovered);
+        let (suite, config, blacklist_sources, seen_for_eval, supported_aliases) = {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
             let blacklist_sources: Vec<String> = guard
                 .blacklist
@@ -1260,11 +1261,16 @@ impl RegoRoutingEngine {
                 &guard.cla_aliases,
                 &guard.group_members,
             );
+            let seen_for_eval = if is_recovered {
+                Vec::new()
+            } else {
+                guard.seen_cache.snapshot()
+            };
             (
                 guard.suite.clone(),
                 guard.config.clone(),
                 blacklist_sources,
-                guard.seen_cache.snapshot(),
+                seen_for_eval,
                 supported_aliases,
             )
         };
@@ -1284,8 +1290,9 @@ impl RegoRoutingEngine {
                 "treb_block_type": config.treb_block_type,
                 "record_treb": config.record_treb,
                 "blacklist_sources": blacklist_sources,
-                "seen_cache": seen_snapshot,
+                "seen_cache": seen_for_eval,
             },
+            "is_recovered": is_recovered,
             "current_dtn_time_ms": DtnTime::now().millisecs(),
             "ingress": {
                 "cla_type": "bpa",
@@ -1304,7 +1311,9 @@ impl RegoRoutingEngine {
             if commit_state && (decision.action == "ACCEPT" || decision.action == "DELIVER_LOCAL") {
                 guard.seen_cache.insert(canonical_id.clone());
                 persist_seen = true;
-                if let Some(quota) = extract_spray_quota(bundle, reader) {
+                if (!is_recovered || guard.spray_tracker.get(&canonical_id).is_none())
+                    && let Some(quota) = extract_spray_quota(bundle, reader)
+                {
                     guard.spray_tracker.set(canonical_id.clone(), quota);
                     persist_quota = Some(quota);
                 }

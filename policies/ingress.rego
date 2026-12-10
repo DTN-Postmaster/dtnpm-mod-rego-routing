@@ -30,11 +30,24 @@ deny_expired if {
 	helpers.is_lifetime_expired(input.bundle, input.current_dtn_time_ms)
 }
 
+is_recovered if {
+	object.get(input, "is_recovered", false) == true
+}
+
 deny_hop_limit if {
 	not deny_blacklist
 	not is_local_dest
 	not deny_expired
+	not is_recovered
 	helpers.will_exceed_hop_limit(input.bundle)
+}
+
+deny_hop_limit if {
+	not deny_blacklist
+	not is_local_dest
+	not deny_expired
+	is_recovered
+	helpers.is_hop_limit_reached(input.bundle)
 }
 
 deny_storm if {
@@ -42,6 +55,7 @@ deny_storm if {
 	not is_local_dest
 	not deny_expired
 	not deny_hop_limit
+	not is_recovered
 	helpers.is_storm_or_loop(input.bundle, input.node)
 }
 
@@ -62,14 +76,17 @@ hop_count_mutations := [
 		"value": hcb.hop_count + 1,
 	},
 ] if {
+	not is_recovered
 	hcb := helpers.get_hop_count_block(input.bundle)
 } else := []
 
 should_record_treb if {
+	not is_recovered
 	helpers.has_treb_block(input.bundle, input.node)
 }
 
 should_record_treb if {
+	not is_recovered
 	object.get(input.node, "record_treb", false) == true
 }
 
@@ -201,6 +218,7 @@ aprs_route_mutations := [
 		},
 	},
 ] if {
+	not is_recovered
 	aprs_can_consume_strict
 	traj := helpers.get_trajectory_payload(input.bundle)
 } else := [
@@ -211,6 +229,7 @@ aprs_route_mutations := [
 		"value": helpers.get_local_aprs_id(input.node),
 	},
 ] if {
+	not is_recovered
 	aprs_can_service_alias
 } else := []
 

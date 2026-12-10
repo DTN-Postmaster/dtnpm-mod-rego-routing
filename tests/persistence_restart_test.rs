@@ -907,3 +907,152 @@ fn working_state_store_batched_ingress_egress_persists_and_caps() {
     assert_eq!(capped_snap.spray_quotas.len(), 16);
     assert_eq!(store.load_decision_log(16).expect("capped log").len(), 16);
 }
+
+#[test]
+fn recovered_bundle_is_not_dropped_as_duplicate_or_double_mutated() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = InternalStorage::new_disk(dir.path()).expect("app storage");
+    let cfg = RegoRoutingConfig {
+        local_eid: "dtn://f4jxq/".to_string(),
+        node_eids: vec!["dtn://f4jxq/".to_string()],
+        record_treb: true,
+        ..Default::default()
+    };
+    let module = RegoRoutingModule::with_config(cfg).expect("module");
+    module
+        .attach_storage(storage.connection())
+        .expect("attach storage");
+
+    let (bundle, raw) = Builder::new(
+        "dtn://va3nb-10/chat".parse().expect("src"),
+        "dtn://kc1hag/chat".parse().expect("dst"),
+    )
+    .with_payload(Cow::Borrowed(b"hello"))
+    .build(CreationTimestamp::now())
+    .expect("build bundle");
+    let reader = hardy_bpv7::reader::PlainReader {
+        blocks: &bundle.blocks,
+        source_data: &raw,
+    };
+
+    // 1. First network arrival is accepted and recorded in seen_cache.
+    let net_meta = hardy_bpa::bundle::BundleMetadata::new(
+        time::OffsetDateTime::now_utc(),
+        hardy_bpa::bundle::Origin::Ingress {
+            peer_node: None,
+            peer_addr: None,
+            cla: Arc::from("tcp-cla-1"),
+        },
+    );
+    let first = module
+        .engine()
+        .evaluate_ingress_bundle(&bundle, &reader, &net_meta, true)
+        .expect("first ingress eval");
+    assert_eq!(first.action, "ACCEPT");
+    assert!(!first.mutations.is_empty());
+
+    // 2. A true network duplicate over a CLA is still dropped.
+    let dup = module
+        .engine()
+        .evaluate_ingress_bundle(&bundle, &reader, &net_meta, true)
+        .expect("duplicate ingress eval");
+    assert_eq!(dup.action, "DROP");
+
+    // 3. Re-ingestion during store recovery (Origin::Recovered) must ACCEPT without mutating again.
+    let rec_meta = hardy_bpa::bundle::BundleMetadata::new(
+        time::OffsetDateTime::now_utc(),
+        hardy_bpa::bundle::Origin::Recovered,
+    );
+    let recovered = module
+        .engine()
+        .evaluate_ingress_bundle(&bundle, &reader, &rec_meta, true)
+        .expect("recovered ingress eval");
+    assert_eq!(recovered.action, "ACCEPT");
+    assert!(
+        recovered.mutations.is_empty(),
+        "recovered bundle must not be double-mutated"
+    );
+}
+
+#[test]
+fn recovered_spray_and_wait_bundle_preserves_remaining_quota() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = InternalStorage::new_disk(dir.path()).expect("app storage");
+    let cfg = RegoRoutingConfig {
+        local_eid: "dtn://f4jxq/".to_string(),
+        node_eids: vec!["dtn://f4jxq/".to_string()],
+        ..Default::default()
+    };
+    let module = RegoRoutingModule::with_config(cfg).expect("module");
+    module
+        .attach_storage(storage.connection())
+        .expect("attach storage");
+
+    let builder = Builder::new(
+        "dtn://va3nb-10/chat".parse().expect("src"),
+        "dtn://kc1hag/chat".parse().expect("dst"),
+    )
+    .with_payload(Cow::Borrowed(b"snw-recover"));
+    let builder =
+        apply_routing_extensions(builder, None, None, Some(8)).expect("apply routing extensions");
+    let (bundle, raw) = builder
+        .build(CreationTimestamp::now())
+        .expect("build bundle");
+    let reader = hardy_bpv7::reader::PlainReader {
+        blocks: &bundle.blocks,
+        source_data: &raw,
+    };
+
+    let net_meta = hardy_bpa::bundle::BundleMetadata::new(
+        time::OffsetDateTime::now_utc(),
+        hardy_bpa::bundle::Origin::Ingress {
+            peer_node: None,
+            peer_addr: None,
+            cla: Arc::from("tcp-cla-1"),
+        },
+    );
+    assert_eq!(
+        module
+            .engine()
+            .evaluate_ingress_bundle(&bundle, &reader, &net_meta, true)
+            .expect("ingress")
+            .action,
+        "ACCEPT"
+    );
+
+    // Forward once to a relay -> binary split halves local tracked quota 8 -> 4.
+    let next_hop: Eid = "dtn://relay1/".parse().expect("relay1");
+    let egress1 = module
+        .engine()
+        .evaluate_egress_bundle(&bundle, &reader, &net_meta, &next_hop)
+        .expect("egress 1");
+    assert_eq!(egress1.action, "FORWARD_REPLICATE");
+
+    // Simulate store recovery re-ingesting the same wire bundle (which still has L=8 on disk).
+    let rec_meta = hardy_bpa::bundle::BundleMetadata::new(
+        time::OffsetDateTime::now_utc(),
+        hardy_bpa::bundle::Origin::Recovered,
+    );
+    assert_eq!(
+        module
+            .engine()
+            .evaluate_ingress_bundle(&bundle, &reader, &rec_meta, true)
+            .expect("recovered ingress")
+            .action,
+        "ACCEPT"
+    );
+
+    // Next egress must split from the preserved quota 4 -> 2, NOT reset to 8 -> 4.
+    let next_hop2: Eid = "dtn://relay2/".parse().expect("relay2");
+    let egress2 = module
+        .engine()
+        .evaluate_egress_bundle(&bundle, &reader, &net_meta, &next_hop2)
+        .expect("egress 2");
+    assert_eq!(egress2.action, "FORWARD_REPLICATE");
+    let updated_quota = egress2
+        .mutations
+        .iter()
+        .find_map(|m| m.local_quota)
+        .expect("snw egress local_quota");
+    assert_eq!(updated_quota, 2, "quota must split 4 -> 2, not reset to 8");
+}
