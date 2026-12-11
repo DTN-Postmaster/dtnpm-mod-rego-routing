@@ -22,17 +22,17 @@ if [ "$STAGED_ONLY" = true ] && git rev-parse --is-inside-work-tree >/dev/null 2
 fi
 
 if [ "$RUN_RUST_CHECKS" = true ]; then
-    echo "=== [1/7] Formatting check (cargo fmt) ==="
+    echo "=== [1/9] Formatting check (cargo fmt) ==="
     cargo fmt --all -- --check
 
-    echo "=== [2/7] Clippy lints (production strict + test warnings) ==="
+    echo "=== [2/9] Clippy lints (production strict + test warnings) ==="
     cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used -D clippy::panic
     cargo clippy --workspace --tests -- -W clippy::all
 else
-    echo "=== [1/7] & [2/7] Skipping Rust fmt & clippy (no staged Rust/config files) ==="
+    echo "=== [1/9] & [2/9] Skipping Rust fmt & clippy (no staged Rust/config files) ==="
 fi
 
-echo "=== [3/7] Secrets scan (gitleaks) ==="
+echo "=== [3/9] Secrets scan (gitleaks) ==="
 if command -v gitleaks >/dev/null 2>&1; then
     gitleaks git --no-banner --redact --config .gitleaks.toml .
 elif [ "$STRICT" = true ]; then
@@ -43,7 +43,7 @@ else
 fi
 
 if [ "$RUN_RUST_CHECKS" = true ]; then
-    echo "=== [4/7] Rust vulnerability audit (cargo-audit) ==="
+    echo "=== [4/9] Rust vulnerability audit (cargo-audit) ==="
     if command -v cargo-audit >/dev/null 2>&1 || cargo audit --version >/dev/null 2>&1; then
         if AUDIT_OUT=$(cargo audit 2>&1); then
             echo "$AUDIT_OUT"
@@ -61,7 +61,7 @@ if [ "$RUN_RUST_CHECKS" = true ]; then
         echo "[WARN] cargo-audit not found; skipping"
     fi
 
-    echo "=== [5/7] Supply-chain & license check (cargo-deny) ==="
+    echo "=== [5/9] Supply-chain & license check (cargo-deny) ==="
     if command -v cargo-deny >/dev/null 2>&1 || cargo deny --version >/dev/null 2>&1; then
         if DENY_OUT=$(cargo deny check 2>&1); then
             echo "$DENY_OUT"
@@ -79,10 +79,10 @@ if [ "$RUN_RUST_CHECKS" = true ]; then
         echo "[WARN] cargo-deny not found; skipping"
     fi
 else
-    echo "=== [4/7] & [5/7] Skipping Rust audit & deny (no staged Rust/config files) ==="
+    echo "=== [4/9] & [5/9] Skipping Rust audit & deny (no staged Rust/config files) ==="
 fi
 
-echo "=== [6/7] Frontend dependency audit ==="
+echo "=== [6/9] Frontend dependency audit ==="
 if [ -f "ui/package.json" ]; then
     if command -v pnpm >/dev/null 2>&1; then
         if ! (cd ui && pnpm audit --prod --audit-level=high); then
@@ -102,7 +102,7 @@ else
     echo "No ui/package.json present; skipping frontend audit."
 fi
 
-echo "=== [7/7] Documentation link check (check-doc-links.py) ==="
+echo "=== [7/9] Documentation link check (check-doc-links.py) ==="
 if [ -f "scripts/check-doc-links.py" ]; then
     if command -v python3 >/dev/null 2>&1; then
         if [ "$STAGED_ONLY" = true ]; then
@@ -115,6 +115,38 @@ if [ -f "scripts/check-doc-links.py" ]; then
         exit 1
     else
         echo "[WARN] python3 not found; skipping documentation link check"
+    fi
+fi
+
+echo "=== [8/9] ADR & anti-regression invariants (check-adr-invariants.py) ==="
+if [ -f "scripts/check-adr-invariants.py" ]; then
+    if command -v python3 >/dev/null 2>&1; then
+        if [ "$STAGED_ONLY" = true ]; then
+            python3 ./scripts/check-adr-invariants.py --staged-only .
+        else
+            python3 ./scripts/check-adr-invariants.py .
+        fi
+    elif [ "$STRICT" = true ]; then
+        echo "ERROR: python3 not found in PATH" >&2
+        exit 1
+    else
+        echo "[WARN] python3 not found; skipping ADR invariants check"
+    fi
+fi
+
+echo "=== [9/9] Cross-repo duplication & parity check (check-parity.py) ==="
+if [ -f "scripts/check-parity.py" ]; then
+    if command -v python3 >/dev/null 2>&1; then
+        if [ "$STAGED_ONLY" = true ]; then
+            python3 ./scripts/check-parity.py --staged-only
+        else
+            python3 ./scripts/check-parity.py
+        fi
+    elif [ "$STRICT" = true ]; then
+        echo "ERROR: python3 not found in PATH" >&2
+        exit 1
+    else
+        echo "[WARN] python3 not found; skipping cross-repo parity check"
     fi
 fi
 
