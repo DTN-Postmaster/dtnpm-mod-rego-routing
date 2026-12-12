@@ -383,7 +383,7 @@ export function RegoRoutingView() {
               type="button"
               disabled={busy}
               onClick={() => handleSavePolicy(false)}
-              class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
+              class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
             >
               Compile & Apply
             </button>
@@ -422,7 +422,7 @@ export function RegoRoutingView() {
         <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
           <div>
             <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-              ingress.rego (`package dtn.ingress`)
+              ingress.rego (<code>package dtn.ingress</code>)
             </label>
             <textarea
               rows={12}
@@ -433,7 +433,7 @@ export function RegoRoutingView() {
           </div>
           <div>
             <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-              egress.rego (`package dtn.egress`)
+              egress.rego (<code>package dtn.egress</code>)
             </label>
             <textarea
               rows={12}
@@ -444,7 +444,7 @@ export function RegoRoutingView() {
           </div>
           <div>
             <label class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-              routing.rego (`package dtn.routing`)
+              routing.rego (<code>package dtn.routing</code>)
             </label>
             <textarea
               rows={12}
