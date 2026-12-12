@@ -14,10 +14,18 @@ for arg in "$@"; do
 done
 
 RUN_RUST_CHECKS=true
+RUN_FRONTEND_AUDIT=true
+RUN_DOC_LINKS=true
 if [ "$STAGED_ONLY" = true ] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     STAGED_FILES=$(git diff --cached --name-only --diff-filter=ACMR)
     if [ -z "$STAGED_FILES" ] || ! echo "$STAGED_FILES" | grep -qE '(^|/)(Cargo\.toml|Cargo\.lock|deny\.toml|rust-toolchain\.toml|build\.rs|\.cargo/.*|.*\.rs|policies/.*\.rego)$'; then
         RUN_RUST_CHECKS=false
+    fi
+    if [ -z "$STAGED_FILES" ] || ! echo "$STAGED_FILES" | grep -qE '(^|/)ui/(package\.json|pnpm-lock\.yaml)$'; then
+        RUN_FRONTEND_AUDIT=false
+    fi
+    if [ -z "$STAGED_FILES" ] || ! echo "$STAGED_FILES" | grep -qE '\.md$'; then
+        RUN_DOC_LINKS=false
     fi
 fi
 
@@ -82,40 +90,48 @@ else
     echo "=== [4/9] & [5/9] Skipping Rust audit & deny (no staged Rust/config files) ==="
 fi
 
-echo "=== [6/9] Frontend dependency audit ==="
-if [ -f "ui/package.json" ]; then
-    if command -v pnpm >/dev/null 2>&1; then
-        if ! (cd ui && pnpm audit --prod --audit-level=high); then
-            if [ -n "${CI:-}" ]; then
-                exit 1
-            else
-                echo "[WARN] pnpm audit failed (likely offline); skipping locally"
+if [ "$RUN_FRONTEND_AUDIT" = true ]; then
+    echo "=== [6/9] Frontend dependency audit ==="
+    if [ -f "ui/package.json" ]; then
+        if command -v pnpm >/dev/null 2>&1; then
+            if ! (cd ui && pnpm audit --prod --audit-level=high); then
+                if [ -n "${CI:-}" ]; then
+                    exit 1
+                else
+                    echo "[WARN] pnpm audit failed (likely offline); skipping locally"
+                fi
             fi
+        elif [ -n "${CI:-}" ] && [ "$STRICT" = true ]; then
+            echo "ERROR: pnpm not found in CI environment with ui/ present" >&2
+            exit 1
+        else
+            echo "[WARN] pnpm not available in PATH; skipping frontend audit locally"
         fi
-    elif [ -n "${CI:-}" ] && [ "$STRICT" = true ]; then
-        echo "ERROR: pnpm not found in CI environment with ui/ present" >&2
-        exit 1
     else
-        echo "[WARN] pnpm not available in PATH; skipping frontend audit locally"
+        echo "No ui/package.json present; skipping frontend audit."
     fi
 else
-    echo "No ui/package.json present; skipping frontend audit."
+    echo "=== [6/9] Skipping frontend dependency audit (no staged ui/package.json or pnpm-lock.yaml) ==="
 fi
 
-echo "=== [7/9] Documentation link check (check-doc-links.py) ==="
-if [ -f "scripts/check-doc-links.py" ]; then
-    if command -v python3 >/dev/null 2>&1; then
-        if [ "$STAGED_ONLY" = true ]; then
-            python3 ./scripts/check-doc-links.py --staged-only .
+if [ "$RUN_DOC_LINKS" = true ]; then
+    echo "=== [7/9] Documentation link check (check-doc-links.py) ==="
+    if [ -f "scripts/check-doc-links.py" ]; then
+        if command -v python3 >/dev/null 2>&1; then
+            if [ "$STAGED_ONLY" = true ]; then
+                python3 ./scripts/check-doc-links.py --staged-only .
+            else
+                python3 ./scripts/check-doc-links.py .
+            fi
+        elif [ "$STRICT" = true ]; then
+            echo "ERROR: python3 not found in PATH" >&2
+            exit 1
         else
-            python3 ./scripts/check-doc-links.py .
+            echo "[WARN] python3 not found; skipping documentation link check"
         fi
-    elif [ "$STRICT" = true ]; then
-        echo "ERROR: python3 not found in PATH" >&2
-        exit 1
-    else
-        echo "[WARN] python3 not found; skipping documentation link check"
     fi
+else
+    echo "=== [7/9] Skipping documentation link check (no staged .md files) ==="
 fi
 
 echo "=== [8/9] ADR & anti-regression invariants (check-adr-invariants.py) ==="

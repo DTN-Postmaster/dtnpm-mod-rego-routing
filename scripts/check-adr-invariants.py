@@ -5,12 +5,14 @@ Check deterministic ADR invariants and anti-regression rules across DTN Postmast
 Features:
 - Zero external dependencies (Python 3 stdlib only).
 - Enforces ADR 16: no production `spawn_expiration_reaper(` calls and no `auto-purge` UI copy.
+- Enforces ADR 0006: no Unicode emojis in `ui/src/**/*.tsx` (use `<Icon />` from `@dtnpm/web-core-ui/components/Icon`).
 - Forbids `#[allow(deprecated)]` / `#[allow(warnings)]` / `#[expect(...)]` in production Rust,
   handling block/line comments and mid-file `#[cfg(test)]` items accurately.
 - Enforces `common::RunningHamServer` in integration tests (forbids direct `server.run()`).
 - Verifies `adr/README.md` indexes every `adr/NNNN-*.md` file without duplicate ADR numbers.
 - Verifies `ui/dist/index.html` asset integrity (no missing or orphaned bundles), and when
-  `--staged-only` is set, ensures `ui/dist/index.html` and its assets are staged with `ui/src/`.
+  `--staged-only` is set, restricts each check to matching staged files only and ensures
+  `ui/dist/index.html` and its assets are staged with `ui/src/`.
 """
 
 from __future__ import annotations
@@ -29,6 +31,9 @@ FORBIDDEN_ALLOW_RE = re.compile(
 REAPER_CALL_RE = re.compile(r"\bspawn_expiration_reaper\s*\(")
 DIRECT_SERVER_RUN_RE = re.compile(r"\b\w*(?:server|srv)\w*\.run\s*\(")
 CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+UI_EMOJI_RE = re.compile(
+    r"[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U00002300-\U000023FF\U00002B00-\U00002BFF\uFE0F]"
+)
 
 
 def strip_rust_comments(text: str) -> str:
@@ -130,7 +135,7 @@ def line_number_at(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
-def check_rust_invariants(repo: Path) -> list[str]:
+def check_rust_invariants(repo: Path, staged: set[str] | None = None) -> list[str]:
     errors: list[str] = []
     src_dir = repo / "src"
     if not src_dir.is_dir():
@@ -138,6 +143,8 @@ def check_rust_invariants(repo: Path) -> list[str]:
 
     for rs_file in sorted(src_dir.rglob("*.rs")):
         rel = rs_file.relative_to(repo).as_posix()
+        if staged is not None and rel not in staged:
+            continue
         raw_text = rs_file.read_text(encoding="utf-8")
         prod_text = mask_cfg_test_items(strip_rust_comments(raw_text))
 
@@ -161,7 +168,7 @@ def check_rust_invariants(repo: Path) -> list[str]:
     return errors
 
 
-def check_integration_test_invariants(repo: Path) -> list[str]:
+def check_integration_test_invariants(repo: Path, staged: set[str] | None = None) -> list[str]:
     errors: list[str] = []
     tests_dir = repo / "tests"
     if not tests_dir.is_dir():
@@ -170,6 +177,8 @@ def check_integration_test_invariants(repo: Path) -> list[str]:
     for rs_file in sorted(tests_dir.rglob("*.rs")):
         rel = rs_file.relative_to(repo).as_posix()
         if rel == "tests/common/mod.rs":
+            continue
+        if staged is not None and rel not in staged:
             continue
         clean_text = strip_rust_comments(rs_file.read_text(encoding="utf-8"))
         for line_no, line in enumerate(clean_text.splitlines(), start=1):
@@ -181,7 +190,7 @@ def check_integration_test_invariants(repo: Path) -> list[str]:
     return errors
 
 
-def check_ui_copy_invariants(repo: Path) -> list[str]:
+def check_ui_copy_invariants(repo: Path, staged: set[str] | None = None) -> list[str]:
     errors: list[str] = []
     ui_src = repo / "ui" / "src"
     if not ui_src.is_dir():
@@ -191,11 +200,38 @@ def check_ui_copy_invariants(repo: Path) -> list[str]:
         if not ui_file.is_file() or ui_file.suffix not in {".ts", ".tsx"}:
             continue
         rel = ui_file.relative_to(repo).as_posix()
+        if staged is not None and rel not in staged:
+            continue
         text = ui_file.read_text(encoding="utf-8")
         for line_no, line in enumerate(text.splitlines(), start=1):
             if "auto-purge" in line.lower():
                 errors.append(
                     f"{repo.name}/{rel}:{line_no}: stale `auto-purge` UI copy violates ADR 16"
+                )
+    return errors
+
+
+def check_ui_emoji_invariants(repo: Path, staged: set[str] | None = None) -> list[str]:
+    errors: list[str] = []
+    ui_src = repo / "ui" / "src"
+    if not ui_src.is_dir():
+        return errors
+
+    for tsx_file in sorted(ui_src.rglob("*.tsx")):
+        if not tsx_file.is_file():
+            continue
+        rel = tsx_file.relative_to(repo).as_posix()
+        if staged is not None and rel not in staged:
+            continue
+        text = tsx_file.read_text(encoding="utf-8")
+        for line_no, line in enumerate(text.splitlines(), start=1):
+            m = UI_EMOJI_RE.search(line)
+            if m:
+                glyph = m.group(0)
+                errors.append(
+                    f"{repo.name}/{rel}:{line_no}: forbidden UI emoji '{glyph}' in TSX "
+                    '(violates ADR 0006; use <Icon name="..." /> from '
+                    "@dtnpm/web-core-ui/components/Icon)"
                 )
     return errors
 
@@ -263,12 +299,18 @@ def is_git_tracked(repo: Path, rel_path: str) -> bool:
         return False
 
 
-def check_ui_dist(repo: Path, staged_only: bool) -> list[str]:
+def check_ui_dist(repo: Path, staged_only: bool, staged: set[str] | None = None) -> list[str]:
     errors: list[str] = []
     dist_dir = repo / "ui" / "dist"
     index_html = dist_dir / "index.html"
     if not index_html.is_file():
         return errors
+
+    if staged is not None:
+        has_ui_src = any(p.startswith("ui/src/") for p in staged)
+        has_ui_dist = any(p.startswith("ui/dist/") for p in staged)
+        if not has_ui_src and not has_ui_dist:
+            return errors
 
     html = index_html.read_text(encoding="utf-8")
     referenced = set(ASSET_REF_RE.findall(html))
@@ -296,18 +338,18 @@ def check_ui_dist(repo: Path, staged_only: bool) -> list[str]:
                 )
 
     if staged_only:
-        staged = get_staged_files(repo)
-        if staged is not None:
-            has_ui_src = any(p.startswith("ui/src/") for p in staged)
-            if has_ui_src and "ui/dist/index.html" not in staged:
+        staged_files = staged if staged is not None else get_staged_files(repo)
+        if staged_files is not None:
+            has_ui_src = any(p.startswith("ui/src/") for p in staged_files)
+            if has_ui_src and "ui/dist/index.html" not in staged_files:
                 errors.append(
                     f"{repo.name}: staged changes in ui/src/ without rebuilt ui/dist/index.html "
                     "(run `cd ui && pnpm build`)"
                 )
-            if "ui/dist/index.html" in staged:
+            if "ui/dist/index.html" in staged_files:
                 for asset_rel in sorted(referenced):
                     repo_asset = f"ui/dist/{asset_rel}"
-                    if repo_asset not in staged and not is_git_tracked(repo, repo_asset):
+                    if repo_asset not in staged_files and not is_git_tracked(repo, repo_asset):
                         errors.append(
                             f"{repo.name}: ui/dist/index.html is staged but referenced '{repo_asset}' "
                             "is neither staged nor tracked in git"
@@ -317,11 +359,14 @@ def check_ui_dist(repo: Path, staged_only: bool) -> list[str]:
 
 def check_repo(repo: Path, staged_only: bool) -> list[str]:
     errors: list[str] = []
-    errors.extend(check_rust_invariants(repo))
-    errors.extend(check_integration_test_invariants(repo))
-    errors.extend(check_ui_copy_invariants(repo))
-    errors.extend(check_adr_registry(repo))
-    errors.extend(check_ui_dist(repo, staged_only))
+    staged = get_staged_files(repo) if staged_only else None
+    errors.extend(check_rust_invariants(repo, staged))
+    errors.extend(check_integration_test_invariants(repo, staged))
+    errors.extend(check_ui_copy_invariants(repo, staged))
+    errors.extend(check_ui_emoji_invariants(repo, staged))
+    if staged is None or any(p.startswith("adr/") for p in staged):
+        errors.extend(check_adr_registry(repo))
+    errors.extend(check_ui_dist(repo, staged_only, staged))
     return errors
 
 

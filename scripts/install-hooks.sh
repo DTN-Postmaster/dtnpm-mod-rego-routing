@@ -11,7 +11,7 @@ cat > "${HOOKS_DIR}/pre-commit" << 'EOF'
 set -euo pipefail
 
 echo "[pre-commit] Running strict security and quality gate..."
-"$(git rev-parse --show-toplevel)/scripts/check-security.sh"
+"$(git rev-parse --show-toplevel)/scripts/check-security.sh" --strict --staged-only
 EOF
 
 chmod +x "${HOOKS_DIR}/pre-commit"
