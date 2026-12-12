@@ -357,17 +357,39 @@ def check_ui_dist(repo: Path, staged_only: bool, staged: set[str] | None = None)
     return errors
 
 
-def check_repo(repo: Path, staged_only: bool) -> list[str]:
+def check_repo(
+    repo: Path, staged_only: bool
+) -> tuple[list[str], list[str], list[str]]:
     errors: list[str] = []
+    ran: list[str] = []
+    skipped: list[str] = []
     staged = get_staged_files(repo) if staged_only else None
-    errors.extend(check_rust_invariants(repo, staged))
-    errors.extend(check_integration_test_invariants(repo, staged))
-    errors.extend(check_ui_copy_invariants(repo, staged))
-    errors.extend(check_ui_emoji_invariants(repo, staged))
-    if staged is None or any(p.startswith("adr/") for p in staged):
+
+    if staged is None:
+        errors.extend(check_rust_invariants(repo, None))
+        errors.extend(check_integration_test_invariants(repo, None))
+        errors.extend(check_ui_copy_invariants(repo, None))
+        errors.extend(check_ui_emoji_invariants(repo, None))
         errors.extend(check_adr_registry(repo))
-    errors.extend(check_ui_dist(repo, staged_only, staged))
-    return errors
+        errors.extend(check_ui_dist(repo, staged_only, None))
+        return errors, ["rust", "tests", "ui-copy", "ui-emoji", "adr", "ui-dist"], []
+
+    checks = [
+        ("rust", any(p.startswith("src/") and p.endswith(".rs") for p in staged), lambda: check_rust_invariants(repo, staged)),
+        ("tests", any(p.startswith("tests/") and p.endswith(".rs") and p != "tests/common/mod.rs" for p in staged), lambda: check_integration_test_invariants(repo, staged)),
+        ("ui-copy", any(p.startswith("ui/src/") and p.endswith((".ts", ".tsx")) for p in staged), lambda: check_ui_copy_invariants(repo, staged)),
+        ("ui-emoji", any(p.startswith("ui/src/") and p.endswith(".tsx") for p in staged), lambda: check_ui_emoji_invariants(repo, staged)),
+        ("adr", any(p.startswith("adr/") for p in staged), lambda: check_adr_registry(repo)),
+        ("ui-dist", any(p.startswith(("ui/src/", "ui/dist/")) for p in staged), lambda: check_ui_dist(repo, staged_only, staged)),
+    ]
+    for label, should_run, fn in checks:
+        if should_run:
+            ran.append(label)
+            errors.extend(fn())
+        else:
+            skipped.append(label)
+
+    return errors, ran, skipped
 
 
 def main() -> int:
@@ -388,6 +410,8 @@ def main() -> int:
     args = parser.parse_args()
 
     all_errors: list[str] = []
+    all_ran: set[str] = set()
+    all_skipped: set[str] = set()
     checked = 0
     for raw_path in args.paths:
         repo = Path(raw_path).resolve()
@@ -395,7 +419,10 @@ def main() -> int:
             all_errors.append(f"{raw_path}: directory does not exist")
             continue
         checked += 1
-        all_errors.extend(check_repo(repo, args.staged_only))
+        repo_errors, ran, skipped = check_repo(repo, args.staged_only)
+        all_errors.extend(repo_errors)
+        all_ran.update(ran)
+        all_skipped.update(skipped)
 
     if checked == 0 and not all_errors:
         all_errors.append("no valid repository directories were checked")
@@ -405,7 +432,16 @@ def main() -> int:
             print(f"[FAIL] {err}", file=sys.stderr)
         return 1
 
-    print(f"ADR & anti-regression invariants passed ({checked} repo(s) checked).")
+    if args.staged_only:
+        ran_str = ", ".join(sorted(all_ran)) if all_ran else "none"
+        skip_only = sorted(all_skipped - all_ran)
+        skip_str = ", ".join(skip_only) if skip_only else "none"
+        print(
+            f"ADR & anti-regression invariants passed "
+            f"({checked} repo(s) checked; ran: {ran_str}; skipped: {skip_str})."
+        )
+    else:
+        print(f"ADR & anti-regression invariants passed ({checked} repo(s) checked).")
     return 0
 
 

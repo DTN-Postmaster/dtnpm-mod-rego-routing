@@ -1,18 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-HOOKS_DIR="${REPO_ROOT}/.git/hooks"
+cd "$(dirname "$0")/.."
+HOOK_PATH=".git/hooks/pre-commit"
 
-mkdir -p "${HOOKS_DIR}"
-
-cat > "${HOOKS_DIR}/pre-commit" << 'EOF'
+mkdir -p .git/hooks
+cat > "$HOOK_PATH" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-
 echo "[pre-commit] Running strict security and quality gate..."
-"$(git rev-parse --show-toplevel)/scripts/check-security.sh" --strict --staged-only
+exec ./scripts/check-security.sh --strict --staged-only
 EOF
-
-chmod +x "${HOOKS_DIR}/pre-commit"
-echo "Installed pre-commit hook at ${HOOKS_DIR}/pre-commit"
+chmod +x "$HOOK_PATH"
+echo "Installed pre-commit hook at $(pwd)/$HOOK_PATH"

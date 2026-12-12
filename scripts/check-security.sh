@@ -42,7 +42,11 @@ fi
 
 echo "=== [3/9] Secrets scan (gitleaks) ==="
 if command -v gitleaks >/dev/null 2>&1; then
-    gitleaks git --no-banner --redact --config .gitleaks.toml .
+    if [ "$STAGED_ONLY" = true ]; then
+        gitleaks git --pre-commit --staged --no-banner --redact --config .gitleaks.toml .
+    else
+        gitleaks git --no-banner --redact --config .gitleaks.toml .
+    fi
 elif [ "$STRICT" = true ]; then
     echo "ERROR: gitleaks not found in PATH" >&2
     exit 1
