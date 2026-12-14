@@ -247,7 +247,7 @@ export function RegoRoutingView() {
         </div>
         {policyStatus && (
           <div class="flex items-center gap-2 text-xs">
-            <span class="px-2.5 py-1 rounded-full bg-indigo-100 text-indigo-800 dark:bg-indigo-900/50 dark:text-indigo-200 font-semibold">
+            <span class="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-200 font-semibold">
               Profile: {policyStatus.config.active_profile}
             </span>
             <span class="px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
