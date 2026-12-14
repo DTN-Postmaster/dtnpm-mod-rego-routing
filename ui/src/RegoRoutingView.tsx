@@ -270,7 +270,7 @@ export function RegoRoutingView() {
       )}
 
       {/* Blacklist CRUD */}
-      <section class="bg-slate-50 dark:bg-slate-900/40 p-4 rounded-xl border border-slate-200 dark:border-slate-700 space-y-4">
+      <section class="space-y-4">
         <h4 class="text-sm font-semibold text-slate-800 dark:text-slate-100">
           Source EID Blacklist (Ingress Filter)
         </h4>
@@ -312,7 +312,7 @@ export function RegoRoutingView() {
 
         <div class="overflow-x-auto">
           <table class="min-w-full text-sm text-left">
-            <thead class="text-xs uppercase text-slate-500 border-b dark:border-slate-700">
+            <thead class="text-xs font-semibold text-slate-500 border-b dark:border-slate-700">
               <tr>
                 <th class="py-2 pr-4">EID Pattern</th>
                 <th class="py-2 pr-4">Reason</th>
@@ -365,7 +365,7 @@ export function RegoRoutingView() {
       </section>
 
       {/* Policy Profile & Editor */}
-      <section class="bg-slate-50 dark:bg-slate-900/40 p-4 rounded-xl border border-slate-200 dark:border-slate-700 space-y-4">
+      <section class="pt-6 border-t border-slate-200 dark:border-slate-700 space-y-4">
         <div class="flex flex-wrap justify-between items-center gap-2">
           <h4 class="text-sm font-semibold text-slate-800 dark:text-slate-100">
             Active OPA / Rego Policies
@@ -457,7 +457,7 @@ export function RegoRoutingView() {
       </section>
 
       {/* Audit log */}
-      <section class="bg-slate-50 dark:bg-slate-900/40 p-4 rounded-xl border border-slate-200 dark:border-slate-700 space-y-3">
+      <section class="pt-6 border-t border-slate-200 dark:border-slate-700 space-y-3">
         <div class="flex justify-between items-center">
           <h4 class="text-sm font-semibold text-slate-800 dark:text-slate-100">
             Rego Decision Audit Log ({decisions.length})
@@ -484,7 +484,7 @@ export function RegoRoutingView() {
 
         <div class="overflow-x-auto">
           <table class="min-w-full text-xs text-left">
-            <thead class="uppercase text-slate-500 border-b dark:border-slate-700">
+            <thead class="font-semibold text-slate-500 border-b dark:border-slate-700">
               <tr>
                 <th class="py-2 pr-3">Time (UTC)</th>
                 <th class="py-2 pr-3">Phase</th>
