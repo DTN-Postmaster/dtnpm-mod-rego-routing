@@ -1,11 +1,11 @@
 //! Hardy BPA [`FilterPack`] adapters executing OPA/Rego policies at Ingress
-//! (`Verifier` + `Classifier`) and Egress (`Rewriter`).
+//! (`Classifier`) and Egress (`Rewriter`).
 
 use std::sync::Arc;
 
 use hardy_bpa::filter::{
-    Boundary, Classifier, ClassifyContext, RewriteContext, Rewriter, Verdict, Verifier,
-    VerifyContext, pack::FilterPack, slots::MetadataDelta,
+    Boundary, Classifier, ClassifyContext, RewriteContext, Rewriter, Verdict, pack::FilterPack,
+    slots::MetadataDelta,
 };
 use hardy_bpa::routing::RouteAction;
 use hardy_bpv7::{block, crc, status_report::ReasonCode};
@@ -23,36 +23,10 @@ use crate::policy::RegoDecision;
 
 hardy_bpa::slot!(pub static REGO_BUNDLE_DECISION: StagedBundleDecision);
 
-/// Ingress verifier enforcing fail-closed Rego drops (blacklist, Hop Count Type 10,
-/// expired lifetime, storm prevention / duplicate & APRS loop guard).
-#[derive(Clone)]
-pub struct RegoIngressVerifier {
-    engine: Arc<RegoRoutingEngine>,
-}
-
-impl RegoIngressVerifier {
-    pub fn new(engine: Arc<RegoRoutingEngine>) -> Self {
-        Self { engine }
-    }
-}
-
-impl Verifier for RegoIngressVerifier {
-    fn verify(&self, ctx: &VerifyContext<'_>) -> Verdict {
-        match self
-            .engine
-            .evaluate_ingress_bundle(ctx.bundle(), ctx.reader(), ctx.metadata(), false)
-        {
-            Ok(decision) => decision_to_drop_verdict(&decision).unwrap_or(Verdict::Continue(())),
-            Err(err) => {
-                warn!("Rego ingress verifier error (fail-closed drop): {err}");
-                Verdict::Drop(None)
-            }
-        }
-    }
-}
-
-/// Ingress classifier committing deduplication state, Spray-and-Wait tracking,
-/// staged extension mutations, and dynamic `route_key` overrides into Hardy slots.
+/// Ingress classifier enforcing fail-closed Rego drops (blacklist, Hop Count Type 10,
+/// expired lifetime, storm prevention / duplicate & APRS loop guard) and committing
+/// deduplication state, Spray-and-Wait tracking, staged extension mutations, and dynamic
+/// `route_key` overrides into Hardy slots in a single pass.
 #[derive(Clone)]
 pub struct RegoIngressClassifier {
     engine: Arc<RegoRoutingEngine>,

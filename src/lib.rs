@@ -32,8 +32,7 @@ pub use engine::{
 };
 pub use error::RegoRoutingError;
 pub use filter::{
-    REGO_BUNDLE_DECISION, RegoEgressRewriter, RegoIngressClassifier, RegoIngressVerifier,
-    build_filter_pack,
+    REGO_BUNDLE_DECISION, RegoEgressRewriter, RegoIngressClassifier, build_filter_pack,
 };
 pub use policy::{DesiredRoute, PolicySources, PolicySuite, RegoDecision, RibDecision};
 pub use rib::RegoRib;

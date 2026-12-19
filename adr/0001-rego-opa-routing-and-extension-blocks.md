@@ -1,7 +1,13 @@
 # ADR-0001: Declarative OPA/Rego Routing Engine and BPv7 Extension Blocks
 
-- **Status**: Accepted
+- **Status**: Accepted (Partially Superseded by [ADR-0002](0002-single-pass-classifier-and-rego-rib.md))
 - **Date**: 2026-11-15
+
+> [!IMPORTANT]
+> **Partially Superseded by [ADR-0002](0002-single-pass-classifier-and-rego-rib.md)**:
+> - **Single-Pass Ingress Classification**: `build_filter_pack` wires only `RegoIngressClassifier` (on both ingress and originate hooks) and `RegoEgressRewriter`; the redundant `RegoIngressVerifier` has been removed to avoid evaluating Rego twice per bundle while retaining fail-closed `Verdict::Drop` and `REGO_BUNDLE_DECISION` slot staging.
+> - **Per-Bundle `RegoRib` & `policies/routing.rego`**: Dynamic forwarding is evaluated per bundle by `RegoRib::decide` (`src/rib.rs`) over `data.dtn.routing.decide` with `default routes := []` rather than installing blanket wildcards or relying on `RouteAction::ForwardReplicate` for new features (aligned with `ricktaylor/hardy#798`).
+> - **Retained Invariants**: Embedded `regorus` engine (`--policy-dir`, SQLite/WebUI hot reload), `RegoEgressRewriter` mutation staging and Hop Count delegation, BPv7 extension block formats (Types 200, 194, configurable TREB 201, arbitrary custom CBOR blocks up to depth 32), and Admin-only PBAC enforcement remain in force.
 
 ## Context
 
