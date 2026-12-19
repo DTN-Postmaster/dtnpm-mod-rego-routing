@@ -992,6 +992,50 @@ impl AnsrvrService {
             }
         }
     }
+
+    /// Evaluates the station's BPSec [`VerifyPolicy`] for a delivered bundle.
+    ///
+    /// Returns `true` if processing should continue, or `false` if the bundle
+    /// must be dropped (fail-closed under [`VerifyPolicy::Strict`]).
+    fn check_verify_policy(&self, parsed: &hardy_bpv7::parse::Parsed) -> bool {
+        let bundle = &parsed.bundle;
+        let source_eid = &bundle.primary.id.source;
+        match self.keystore.get_policy() {
+            VerifyPolicy::Ignore => true,
+            VerifyPolicy::Strict => {
+                let auth_status = verify_parsed_bundle(parsed, &self.keystore);
+                if auth_status != AuthStatus::Valid {
+                    warn!(
+                        auth_status = ?auth_status,
+                        source_eid = %source_eid,
+                        bundle_id = %bundle.primary.id.to_key(),
+                        "AnsrvrService: dropping bundle due to strict BPSec policy without valid signature"
+                    );
+                    return false;
+                }
+                true
+            }
+            VerifyPolicy::Warn => {
+                let auth_status = verify_parsed_bundle(parsed, &self.keystore);
+                let reason = match auth_status {
+                    AuthStatus::Valid => None,
+                    AuthStatus::Invalid => Some("invalid BPSec signature"),
+                    AuthStatus::MissingKey => Some("missing inbound BPSec key"),
+                    AuthStatus::Unsigned => Some("unsigned bundle (no BPSec BIB)"),
+                };
+                if let Some(reason) = reason {
+                    warn!(
+                        auth_status = ?auth_status,
+                        source_eid = %source_eid,
+                        bundle_id = %bundle.primary.id.to_key(),
+                        reason,
+                        "AnsrvrService: continuing with unverified bundle under VerifyPolicy::Warn ({reason})"
+                    );
+                }
+                true
+            }
+        }
+    }
 }
 
 fn format_ttl(secs: u64) -> String {
@@ -1078,13 +1122,7 @@ impl Service for AnsrvrService {
             return Ok(());
         };
 
-        let auth_status = verify_parsed_bundle(&parsed, &self.keystore);
-        let policy = self.keystore.get_policy();
-        if policy == VerifyPolicy::Strict && auth_status != AuthStatus::Valid {
-            warn!(
-                auth_status = ?auth_status,
-                "AnsrvrService: dropping bundle due to strict BPSec policy without valid signature"
-            );
+        if !self.check_verify_policy(&parsed) {
             return Ok(());
         }
 
@@ -1345,5 +1383,481 @@ mod tests {
                 .is_ok()
         );
         assert!(svc.check_cq_rate_limit(&newest, now_ms + 5_001).is_err());
+    }
+
+    #[derive(Debug, Clone)]
+    struct CapturedEvent {
+        level: tracing::Level,
+        fields: BTreeMap<String, String>,
+    }
+
+    struct FieldRecorder(BTreeMap<String, String>);
+
+    impl tracing::field::Visit for FieldRecorder {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .insert(field.name().to_string(), format!("{value:?}"));
+        }
+    }
+
+    struct CapturingSubscriber {
+        events: Arc<Mutex<Vec<CapturedEvent>>>,
+    }
+
+    impl CapturingSubscriber {
+        fn new() -> (Self, Arc<Mutex<Vec<CapturedEvent>>>) {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    events: Arc::clone(&events),
+                },
+                events,
+            )
+        }
+    }
+
+    impl tracing::Subscriber for CapturingSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut recorder = FieldRecorder(BTreeMap::new());
+            event.record(&mut recorder);
+            if let Ok(mut guard) = self.events.lock() {
+                guard.push(CapturedEvent {
+                    level: *event.metadata().level(),
+                    fields: recorder.0,
+                });
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    struct RecordingServiceSink {
+        sent_payloads: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl RecordingServiceSink {
+        fn new() -> (Self, Arc<Mutex<Vec<String>>>) {
+            let sent_payloads = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    sent_payloads: Arc::clone(&sent_payloads),
+                },
+                sent_payloads,
+            )
+        }
+    }
+
+    #[async_trait]
+    impl ServiceSink for RecordingServiceSink {
+        async fn unregister(&self) {}
+
+        async fn send(&self, stream: &mut dyn Receiver<Segment>) -> ServiceResult<Id> {
+            let mut buf = Vec::new();
+            loop {
+                match stream.recv().await {
+                    Ok(Segment::Next(chunk)) => buf.extend_from_slice(&chunk),
+                    Ok(Segment::Final(chunk)) => {
+                        buf.extend_from_slice(&chunk);
+                        break;
+                    }
+                    Err(_) => return Err(hardy_bpa::services::Error::StreamCancelled),
+                }
+            }
+            let parsed = parse(Bytes::from(buf))?;
+            let payload = parsed
+                .bundle
+                .blocks
+                .get(&1)
+                .and_then(|blk| blk.payload(&parsed.data))
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
+            if let Ok(mut guard) = self.sent_payloads.lock() {
+                guard.push(payload);
+            }
+            Ok(parsed.bundle.primary.id)
+        }
+    }
+
+    fn build_ansrvr_test_bundle(
+        src: &str,
+        dst: &str,
+        payload: &[u8],
+    ) -> anyhow::Result<(hardy_bpv7::bundle::Bundle, Vec<u8>)> {
+        let src_eid: Eid = src.parse()?;
+        let dst_eid: Eid = dst.parse()?;
+        let (bundle, raw) = Builder::new(src_eid, dst_eid)
+            .with_payload(payload.to_vec().into())
+            .with_lifetime(std::time::Duration::from_secs(3600))
+            .build(CreationTimestamp::now())?;
+        Ok((bundle, raw.into_vec()))
+    }
+
+    fn sign_ansrvr_test_bundle(
+        bundle: &hardy_bpv7::bundle::Bundle,
+        raw: &[u8],
+        secret: &[u8],
+    ) -> anyhow::Result<Vec<u8>> {
+        let key = dtnpm_core::security::KeyEntry {
+            id: "test-out".to_string(),
+            direction: dtnpm_core::security::Direction::Outbound,
+            pattern: "dtn://local/*".to_string(),
+            label: None,
+            secret: secret.to_vec(),
+            created_at: "now".to_string(),
+        };
+        sign_bundle_with_key(bundle, raw, &key, None)
+    }
+
+    async fn setup_policy_test_service(
+        policy: VerifyPolicy,
+        valid_secret: &[u8],
+    ) -> anyhow::Result<(
+        AnsrvrService,
+        Arc<RegoRoutingEngine>,
+        Arc<Mutex<Vec<String>>>,
+    )> {
+        let conn = Connection::open_in_memory()?;
+        AnsrvrStore::migrate(&conn)?;
+        let store = AnsrvrStore::new(Arc::new(Mutex::new(conn)));
+        let engine = Arc::new(RegoRoutingEngine::new(Default::default())?);
+        let keystore = Arc::new(DirectionalKeyStore::empty());
+        keystore.set_policy(policy)?;
+        keystore.add_key(
+            dtnpm_core::security::Direction::Inbound,
+            "dtn://peera/*".to_string(),
+            valid_secret.to_vec(),
+            None,
+        )?;
+        let svc = AnsrvrService::new(
+            AnsrvrConfig::default(),
+            store,
+            Arc::clone(&engine),
+            keystore,
+        );
+        let (sink, sent_payloads) = RecordingServiceSink::new();
+        let service_eid: Eid = "dtn://local/ansrvr".parse()?;
+        svc.on_register(&service_eid, Box::new(sink)).await;
+        Ok((svc, engine, sent_payloads))
+    }
+
+    async fn deliver_and_capture_warns(
+        svc: &AnsrvrService,
+        raw: Vec<u8>,
+    ) -> anyhow::Result<(String, Vec<CapturedEvent>)> {
+        use tracing::instrument::WithSubscriber;
+
+        let total_len = u64::try_from(raw.len())?;
+        let parsed = parse(Bytes::from(raw.clone()))?;
+        let bundle_id = parsed.bundle.primary.id;
+        let bundle_key = bundle_id.to_key();
+        let mut stream = Bytes::from(raw);
+
+        let (subscriber, events) = CapturingSubscriber::new();
+        svc.on_deliver(
+            &bundle_id,
+            OffsetDateTime::now_utc(),
+            total_len,
+            &mut stream,
+        )
+        .with_subscriber(subscriber)
+        .await?;
+
+        let warns = events
+            .lock()
+            .map_err(|_| anyhow::anyhow!("captured events lock poisoned"))?
+            .iter()
+            .filter(|ev| ev.level == tracing::Level::WARN)
+            .cloned()
+            .collect();
+        Ok((bundle_key, warns))
+    }
+
+    fn take_sent_payloads(sent_payloads: &Arc<Mutex<Vec<String>>>) -> anyhow::Result<Vec<String>> {
+        let mut guard = sent_payloads
+            .lock()
+            .map_err(|_| anyhow::anyhow!("sent payloads lock poisoned"))?;
+        Ok(std::mem::take(&mut *guard))
+    }
+
+    fn assert_single_warn_event(
+        warns: &[CapturedEvent],
+        expected_status: &str,
+        expected_source: &str,
+        expected_bundle_key: &str,
+        expected_msg_substr: &str,
+        expected_reason_substr: Option<&str>,
+    ) {
+        assert_eq!(
+            warns.len(),
+            1,
+            "expected exactly 1 WARN event, got {warns:?}"
+        );
+        let fields = &warns[0].fields;
+        assert_eq!(
+            fields.get("auth_status").map(String::as_str),
+            Some(expected_status)
+        );
+        assert_eq!(
+            fields.get("source_eid").map(String::as_str),
+            Some(expected_source)
+        );
+        assert_eq!(
+            fields.get("bundle_id").map(String::as_str),
+            Some(expected_bundle_key)
+        );
+        assert!(
+            fields
+                .get("message")
+                .is_some_and(|m| m.contains(expected_msg_substr)),
+            "expected message to contain '{expected_msg_substr}', got {:?}",
+            fields.get("message")
+        );
+        if let Some(reason_substr) = expected_reason_substr {
+            assert!(
+                fields
+                    .get("reason")
+                    .is_some_and(|r| r.contains(reason_substr)),
+                "expected reason to contain '{reason_substr}', got {:?}",
+                fields.get("reason")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_policy_warn_emits_warn_logs_and_processes_unverified_bundles()
+    -> anyhow::Result<()> {
+        let valid_secret = b"ansrvr_inbound_secret_key_32_byt";
+        let wrong_secret = b"ansrvr_wrong_secret_key_32_bytes";
+        let (svc, engine, sent_payloads) =
+            setup_policy_test_service(VerifyPolicy::Warn, valid_secret).await?;
+
+        // 1. Unsigned bundle: emits warn with auth_status=Unsigned and still processes command
+        let (_, unsigned_raw) =
+            build_ansrvr_test_bundle("dtn://peera/chat", "dtn://local/ansrvr", b"J WARN_UNSIGNED")?;
+        let (bundle_key, warns) = deliver_and_capture_warns(&svc, unsigned_raw).await?;
+        assert_single_warn_event(
+            &warns,
+            "Unsigned",
+            "dtn://peera/chat",
+            &bundle_key,
+            "VerifyPolicy::Warn",
+            Some("unsigned"),
+        );
+        assert_eq!(
+            engine.group_members_snapshot().get("WARN_UNSIGNED"),
+            Some(&vec!["dtn://peera/".to_string()])
+        );
+        let replies = take_sent_payloads(&sent_payloads)?;
+        assert_eq!(replies.len(), 1);
+        assert!(replies[0].starts_with("OK: Joined WARN_UNSIGNED"));
+
+        // 2. Invalid signature: emits warn with auth_status=Invalid and still processes command
+        let (invalid_bundle, invalid_base) =
+            build_ansrvr_test_bundle("dtn://peera/chat", "dtn://local/ansrvr", b"J WARN_INVALID")?;
+        let invalid_raw = sign_ansrvr_test_bundle(&invalid_bundle, &invalid_base, wrong_secret)?;
+        let (bundle_key, warns) = deliver_and_capture_warns(&svc, invalid_raw).await?;
+        assert_single_warn_event(
+            &warns,
+            "Invalid",
+            "dtn://peera/chat",
+            &bundle_key,
+            "VerifyPolicy::Warn",
+            Some("invalid BPSec signature"),
+        );
+        assert_eq!(
+            engine.group_members_snapshot().get("WARN_INVALID"),
+            Some(&vec!["dtn://peera/".to_string()])
+        );
+        let replies = take_sent_payloads(&sent_payloads)?;
+        assert_eq!(replies.len(), 1);
+        assert!(replies[0].starts_with("OK: Joined WARN_INVALID"));
+
+        // 3. MissingKey: emits warn with auth_status=MissingKey and still processes command
+        let (missing_bundle, missing_base) = build_ansrvr_test_bundle(
+            "dtn://unknown/chat",
+            "dtn://local/ansrvr",
+            b"J WARN_MISSING",
+        )?;
+        let missing_raw = sign_ansrvr_test_bundle(&missing_bundle, &missing_base, valid_secret)?;
+        let (bundle_key, warns) = deliver_and_capture_warns(&svc, missing_raw).await?;
+        assert_single_warn_event(
+            &warns,
+            "MissingKey",
+            "dtn://unknown/chat",
+            &bundle_key,
+            "VerifyPolicy::Warn",
+            Some("missing inbound BPSec key"),
+        );
+        assert_eq!(
+            engine.group_members_snapshot().get("WARN_MISSING"),
+            Some(&vec!["dtn://unknown/".to_string()])
+        );
+        let replies = take_sent_payloads(&sent_payloads)?;
+        assert_eq!(replies.len(), 1);
+        assert!(replies[0].starts_with("OK: Joined WARN_MISSING"));
+
+        // 4. Valid signature: emits no warn and processes command
+        let (valid_bundle, valid_base) =
+            build_ansrvr_test_bundle("dtn://peera/chat", "dtn://local/ansrvr", b"J WARN_VALID")?;
+        let valid_raw = sign_ansrvr_test_bundle(&valid_bundle, &valid_base, valid_secret)?;
+        let (_, warns) = deliver_and_capture_warns(&svc, valid_raw).await?;
+        assert!(warns.is_empty(), "valid signature must not emit warn logs");
+        assert_eq!(
+            engine.group_members_snapshot().get("WARN_VALID"),
+            Some(&vec!["dtn://peera/".to_string()])
+        );
+        let replies = take_sent_payloads(&sent_payloads)?;
+        assert_eq!(replies.len(), 1);
+        assert!(replies[0].starts_with("OK: Joined WARN_VALID"));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verify_policy_ignore_processes_silently_without_warnings() -> anyhow::Result<()> {
+        let valid_secret = b"ansrvr_inbound_secret_key_32_byt";
+        let wrong_secret = b"ansrvr_wrong_secret_key_32_bytes";
+        let (svc, engine, sent_payloads) =
+            setup_policy_test_service(VerifyPolicy::Ignore, valid_secret).await?;
+
+        let (_, unsigned_raw) =
+            build_ansrvr_test_bundle("dtn://peera/chat", "dtn://local/ansrvr", b"J IGN_UNSIGNED")?;
+        let (_, warns) = deliver_and_capture_warns(&svc, unsigned_raw).await?;
+        assert!(warns.is_empty());
+
+        let (invalid_bundle, invalid_base) =
+            build_ansrvr_test_bundle("dtn://peera/chat", "dtn://local/ansrvr", b"J IGN_INVALID")?;
+        let invalid_raw = sign_ansrvr_test_bundle(&invalid_bundle, &invalid_base, wrong_secret)?;
+        let (_, warns) = deliver_and_capture_warns(&svc, invalid_raw).await?;
+        assert!(warns.is_empty());
+
+        let (missing_bundle, missing_base) =
+            build_ansrvr_test_bundle("dtn://unknown/chat", "dtn://local/ansrvr", b"J IGN_MISSING")?;
+        let missing_raw = sign_ansrvr_test_bundle(&missing_bundle, &missing_base, valid_secret)?;
+        let (_, warns) = deliver_and_capture_warns(&svc, missing_raw).await?;
+        assert!(warns.is_empty());
+
+        let (valid_bundle, valid_base) =
+            build_ansrvr_test_bundle("dtn://peera/chat", "dtn://local/ansrvr", b"J IGN_VALID")?;
+        let valid_raw = sign_ansrvr_test_bundle(&valid_bundle, &valid_base, valid_secret)?;
+        let (_, warns) = deliver_and_capture_warns(&svc, valid_raw).await?;
+        assert!(warns.is_empty());
+
+        let snapshot = engine.group_members_snapshot();
+        assert_eq!(
+            snapshot.get("IGN_UNSIGNED"),
+            Some(&vec!["dtn://peera/".to_string()])
+        );
+        assert_eq!(
+            snapshot.get("IGN_INVALID"),
+            Some(&vec!["dtn://peera/".to_string()])
+        );
+        assert_eq!(
+            snapshot.get("IGN_MISSING"),
+            Some(&vec!["dtn://unknown/".to_string()])
+        );
+        assert_eq!(
+            snapshot.get("IGN_VALID"),
+            Some(&vec!["dtn://peera/".to_string()])
+        );
+        assert_eq!(take_sent_payloads(&sent_payloads)?.len(), 4);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verify_policy_strict_drops_non_valid_bundles_and_accepts_valid() -> anyhow::Result<()>
+    {
+        let valid_secret = b"ansrvr_inbound_secret_key_32_byt";
+        let wrong_secret = b"ansrvr_wrong_secret_key_32_bytes";
+        let (svc, engine, sent_payloads) =
+            setup_policy_test_service(VerifyPolicy::Strict, valid_secret).await?;
+
+        // 1. Unsigned -> dropped with warn
+        let (_, unsigned_raw) = build_ansrvr_test_bundle(
+            "dtn://peera/chat",
+            "dtn://local/ansrvr",
+            b"J STRICT_UNSIGNED",
+        )?;
+        let (bundle_key, warns) = deliver_and_capture_warns(&svc, unsigned_raw).await?;
+        assert_single_warn_event(
+            &warns,
+            "Unsigned",
+            "dtn://peera/chat",
+            &bundle_key,
+            "strict BPSec policy",
+            None,
+        );
+
+        // 2. Invalid -> dropped with warn
+        let (invalid_bundle, invalid_base) = build_ansrvr_test_bundle(
+            "dtn://peera/chat",
+            "dtn://local/ansrvr",
+            b"J STRICT_INVALID",
+        )?;
+        let invalid_raw = sign_ansrvr_test_bundle(&invalid_bundle, &invalid_base, wrong_secret)?;
+        let (bundle_key, warns) = deliver_and_capture_warns(&svc, invalid_raw).await?;
+        assert_single_warn_event(
+            &warns,
+            "Invalid",
+            "dtn://peera/chat",
+            &bundle_key,
+            "strict BPSec policy",
+            None,
+        );
+
+        // 3. MissingKey -> dropped with warn
+        let (missing_bundle, missing_base) = build_ansrvr_test_bundle(
+            "dtn://unknown/chat",
+            "dtn://local/ansrvr",
+            b"J STRICT_MISSING",
+        )?;
+        let missing_raw = sign_ansrvr_test_bundle(&missing_bundle, &missing_base, valid_secret)?;
+        let (bundle_key, warns) = deliver_and_capture_warns(&svc, missing_raw).await?;
+        assert_single_warn_event(
+            &warns,
+            "MissingKey",
+            "dtn://unknown/chat",
+            &bundle_key,
+            "strict BPSec policy",
+            None,
+        );
+
+        assert!(engine.group_members_snapshot().is_empty());
+        assert!(take_sent_payloads(&sent_payloads)?.is_empty());
+
+        // 4. Valid -> accepted silently without warnings
+        let (valid_bundle, valid_base) =
+            build_ansrvr_test_bundle("dtn://peera/chat", "dtn://local/ansrvr", b"J STRICT_VALID")?;
+        let valid_raw = sign_ansrvr_test_bundle(&valid_bundle, &valid_base, valid_secret)?;
+        let (_, warns) = deliver_and_capture_warns(&svc, valid_raw).await?;
+        assert!(warns.is_empty());
+        assert_eq!(
+            engine.group_members_snapshot().get("STRICT_VALID"),
+            Some(&vec!["dtn://peera/".to_string()])
+        );
+        let replies = take_sent_payloads(&sent_payloads)?;
+        assert_eq!(replies.len(), 1);
+        assert!(replies[0].starts_with("OK: Joined STRICT_VALID"));
+
+        Ok(())
     }
 }
