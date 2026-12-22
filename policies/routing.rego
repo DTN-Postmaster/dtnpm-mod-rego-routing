@@ -59,12 +59,17 @@ peer_already_visited_or_delivered(peer) if {
 	helpers.is_same_node(peer.peer_eid, d)
 }
 
+# Explicit allowlist of APRS CLA peer EIDs permitted for Spray-and-Wait replication.
+# Empty by default so opportunistic multi-copy replication never leaks onto APRS RF.
+aprs_snw_allowed_peers := set()
+
 # 1. Direct delivery when the destination node is connected.
 eligible_dest_peers := [peer |
 	some peer in input.peers
 	helpers.peer_allowed(peer, input.node)
 	not is_local_node(peer.peer_eid)
 	helpers.is_same_node(peer.peer_eid, input.bundle.destination)
+	helpers.peer_eligible_for_bundle(peer, input.bundle)
 ]
 
 # 2. Active APRS strict next-hop (if present).
@@ -76,6 +81,7 @@ eligible_aprs_strict_peers := [peer |
 	helpers.peer_allowed(peer, input.node)
 	not is_local_node(peer.peer_eid)
 	helpers.strict_target_matches_peer(strict_hop, peer.peer_eid)
+	helpers.peer_eligible_for_bundle(peer, input.bundle)
 	not peer_already_visited_or_delivered(peer)
 ]
 
@@ -88,6 +94,7 @@ eligible_aprs_alias_peers := [peer |
 	helpers.peer_allowed(peer, input.node)
 	not is_local_node(peer.peer_eid)
 	helpers.peer_matches_alias(peer, active_alias)
+	helpers.peer_eligible_for_bundle(peer, input.bundle)
 	not peer_already_visited_or_delivered(peer)
 ]
 
@@ -100,14 +107,18 @@ eligible_aprs_group_peers := [peer |
 	helpers.peer_allowed(peer, input.node)
 	not is_local_node(peer.peer_eid)
 	helpers.peer_in_group(peer, active_alias)
+	helpers.peer_eligible_for_bundle(peer, input.bundle)
 	not peer_already_visited_or_delivered(peer)
 ]
 
-# 4. Any non-blacklisted, unvisited connected relay for Spray-and-Wait.
+# 4. Any non-blacklisted, unvisited connected relay for Spray-and-Wait
+# (APRS CLA peers are excluded by default unless listed in `aprs_snw_allowed_peers`).
 eligible_snw_peers := [peer |
 	some peer in input.peers
 	helpers.peer_allowed(peer, input.node)
 	not is_local_node(peer.peer_eid)
+	helpers.peer_allowed_for_snw(peer, aprs_snw_allowed_peers)
+	helpers.peer_eligible_for_bundle(peer, input.bundle)
 	not peer_already_visited_or_delivered(peer)
 ]
 
@@ -119,7 +130,8 @@ eligible_snw_peers := [peer |
 #   4b. APRS ANSRVR group alias active -> FORWARD to subscribed peer (retain: true), else WAIT.
 #   5. Spray-and-Wait (L > 1) -> FORWARD_REPLICATE (retain: true).
 #   6. Spray-and-Wait Wait phase (L <= 1 or all peers delivered) -> WAIT.
-#   7. Plain bundle -> FALLBACK to DefaultRib static routes / Default-to-Wait.
+#   7. Plain bundle -> WAIT if static fallback targets an APRS CLA for non-/chat or >67B,
+#      otherwise FALLBACK to DefaultRib static routes / Default-to-Wait.
 decide := {"action": "WAIT"} if {
 	is_local_node(input.bundle.destination)
 } else := {
@@ -173,4 +185,6 @@ decide := {"action": "WAIT"} if {
 } else := {"action": "WAIT"} if {
 	quota := object.get(input.bundle, "spray_quota", null)
 	quota != null
+} else := {"action": "WAIT"} if {
+	helpers.fallback_targets_ineligible_aprs_peer(input)
 } else := {"action": "FALLBACK"}

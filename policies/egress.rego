@@ -34,33 +34,44 @@ treb_departure_mutations := [
 	should_record_treb
 } else := []
 
+aprs_cla_ineligible_skip if {
+	helpers.is_aprs_cla(input.contact)
+	not helpers.is_aprs_chat_eligible(input.bundle)
+}
+
 peer_is_destination if {
+	not aprs_cla_ineligible_skip
 	input.contact.is_broadcast != true
 	helpers.is_same_node(input.contact.peer_eid, input.bundle.primary.destination)
 }
 
 split_horizon_skip if {
+	not aprs_cla_ineligible_skip
 	not peer_is_destination
 	helpers.is_from_peer(input.bundle, input.contact.peer_eid)
 }
 
 split_horizon_skip if {
+	not aprs_cla_ineligible_skip
 	not peer_is_destination
 	helpers.is_from_source(input.bundle, input.contact.peer_eid)
 }
 
 split_horizon_skip if {
+	not aprs_cla_ineligible_skip
 	not peer_is_destination
 	helpers.has_visited_node(input.bundle, input.node, input.contact.peer_eid)
 }
 
 hop_limit_drop if {
+	not aprs_cla_ineligible_skip
 	not peer_is_destination
 	not split_horizon_skip
 	helpers.is_hop_limit_reached(input.bundle)
 }
 
 spray_wait_active if {
+	not aprs_cla_ineligible_skip
 	not peer_is_destination
 	not split_horizon_skip
 	not hop_limit_drop
@@ -74,6 +85,15 @@ spray_peer_holds if {
 	held := object.get(input.contact, "held_bundle_ids", [])
 	cid := helpers.canonical_bundle_id(input.bundle)
 	cid in held
+}
+
+# 0. APRS CLA guard: only `/chat` bundles with payload <= 67 bytes may egress over APRS RF.
+decision := {
+	"action": "SKIP",
+	"reason": "APRS CLA only admits /chat bundles with payload <= 67 bytes",
+	"mutations": [],
+} if {
+	aprs_cla_ineligible_skip
 }
 
 # 1. Direct delivery to final destination contact.
@@ -111,6 +131,7 @@ peer_is_aprs_strict_hop if {
 }
 
 aprs_strict_mismatch if {
+	not aprs_cla_ineligible_skip
 	not peer_is_destination
 	not split_horizon_skip
 	not hop_limit_drop
@@ -209,6 +230,7 @@ decision := {
 	"reason": "APRS broadcast transmission",
 	"mutations": treb_departure_mutations,
 } if {
+	not aprs_cla_ineligible_skip
 	not peer_is_destination
 	not split_horizon_skip
 	not hop_limit_drop
@@ -223,6 +245,7 @@ decision := {
 	"reason": "APRS unicast forwarding",
 	"mutations": treb_departure_mutations,
 } if {
+	not aprs_cla_ineligible_skip
 	not peer_is_destination
 	not split_horizon_skip
 	not hop_limit_drop
@@ -238,6 +261,7 @@ decision := {
 	"reason": "Standard BPv7 egress forwarding",
 	"mutations": treb_departure_mutations,
 } if {
+	not aprs_cla_ineligible_skip
 	not peer_is_destination
 	not split_horizon_skip
 	not hop_limit_drop

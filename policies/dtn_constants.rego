@@ -34,3 +34,6 @@ spray_phase_wait := 2
 # APRS / Source Trajectory Hop Kinds (Block 200 trajectory_control)
 hop_kind_strict := 1
 hop_kind_alias := 2
+
+# APRS 1.01 maximum message payload length in bytes (no RF fragmentation)
+aprs_max_message_len := 67
