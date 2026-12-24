@@ -445,3 +445,211 @@ decide := {"action": "FALLBACK"} if {
 
     bpa.shutdown().await;
 }
+
+#[tokio::test]
+async fn rego_rib_aprs_cla_end_to_end_eligibility_and_snw_exclusion() {
+    use dtnpm_core::cla_observer::ObservedCla;
+    use dtnpm_core::mesh_blocks::apply_routing_extensions;
+
+    let local_node: NodeId = "dtn://n0call-10/".parse().expect("local node");
+    let aprs_gw: NodeId = "dtn://aprs-gw/".parse().expect("aprs gw");
+    let tcp_relay: NodeId = "dtn://tcp-relay/".parse().expect("tcp relay");
+
+    let cfg = RegoRoutingConfig {
+        local_eid: "dtn://n0call-10/".to_string(),
+        node_eids: vec!["dtn://n0call-10/".to_string()],
+        callsign: Some("N0CALL-10".to_string()),
+        ..Default::default()
+    };
+    let module = Arc::new(RegoRoutingModule::with_config(cfg).expect("module"));
+
+    let (aprs_cla, mut aprs_fwd_rx) = MockCla::new();
+    let (tcp_cla, mut tcp_fwd_rx) = MockCla::new();
+    let observed_aprs = ObservedCla::wrap_with_aliases(
+        "aprs0",
+        "aprs-kiss",
+        vec!["APRS".to_string()],
+        aprs_cla.clone(),
+        module.engine().clone(),
+    );
+    let observed_tcp = ObservedCla::wrap_with_aliases(
+        "tcp0",
+        "tcpclv4",
+        vec!["TCPCL".to_string()],
+        tcp_cla.clone(),
+        module.engine().clone(),
+    );
+
+    let engine = module.engine().clone();
+    let bpa = Bpa::builder()
+        .node_ids([local_node].as_slice().try_into().unwrap())
+        .poll_channel_depth(NonZeroU64::new(16).unwrap().try_into().unwrap())
+        .add_filters(build_filter_pack(module.engine().clone()))
+        .cla("aprs0", observed_aprs, None, ClaInit::default())
+        .cla("tcp0", observed_tcp, None, ClaInit::default())
+        .routing_agent("rego_routing".to_string(), module.routing_agent().clone())
+        .rib(move |default_rib| Arc::new(RegoRib::new(default_rib, engine)))
+        .build()
+        .await
+        .expect("build BPA");
+
+    bpa.start(false).await;
+    aprs_cla.connect_peer(aprs_gw).await;
+    tcp_cla.connect_peer(tcp_relay).await;
+
+    let sink = tcp_cla.sink.get().expect("tcp sink");
+    let src_eid: Eid = "dtn://n0call-10/chat".parse().unwrap();
+
+    // 1. `/chat` <= 67B with APRS1-1 alias -> forwarded to APRS CLA.
+    let ok_dst: Eid = "dtn://n0coll/chat".parse().unwrap();
+    let ok_bldr = Builder::new(src_eid.clone(), ok_dst.clone())
+        .with_payload(std::borrow::Cow::Borrowed(&[b'A'; 67]));
+    let ok_bldr = apply_routing_extensions(ok_bldr, Some(8), Some("APRS1-1"), None).unwrap();
+    let mut ok_wire: Bytes = ok_bldr
+        .build(hardy_bpv7::creation_timestamp::CreationTimestamp::now())
+        .unwrap()
+        .1
+        .into();
+    assert_eq!(
+        sink.dispatch(None, None, &mut ok_wire).await.unwrap(),
+        Acceptance::Accepted
+    );
+
+    let forwarded = timeout(Duration::from_secs(3), aprs_fwd_rx.recv())
+        .await
+        .expect("aprs forward timeout")
+        .expect("aprs channel");
+    assert_eq!(forwarded, ("dtn://aprs-gw/".to_string(), ok_dst));
+
+    // 2. `/chat` 68B with APRS1-1 alias -> must NOT forward to APRS CLA.
+    let big_dst: Eid = "dtn://n0coll/chat".parse().unwrap();
+    let big_bldr = Builder::new(src_eid.clone(), big_dst)
+        .with_payload(std::borrow::Cow::Borrowed(&[b'B'; 68]));
+    let big_bldr = apply_routing_extensions(big_bldr, Some(8), Some("APRS1-1"), None).unwrap();
+    let mut big_wire: Bytes = big_bldr
+        .build(hardy_bpv7::creation_timestamp::CreationTimestamp::now())
+        .unwrap()
+        .1
+        .into();
+    assert_eq!(
+        sink.dispatch(None, None, &mut big_wire).await.unwrap(),
+        Acceptance::Accepted
+    );
+
+    // 3. `/files` 10B with APRS1-1 alias -> must NOT forward to APRS CLA.
+    let files_dst: Eid = "dtn://n0coll/files".parse().unwrap();
+    let files_bldr = Builder::new(src_eid.clone(), files_dst)
+        .with_payload(std::borrow::Cow::Borrowed(b"small-file"));
+    let files_bldr = apply_routing_extensions(files_bldr, Some(8), Some("APRS1-1"), None).unwrap();
+    let mut files_wire: Bytes = files_bldr
+        .build(hardy_bpv7::creation_timestamp::CreationTimestamp::now())
+        .unwrap()
+        .1
+        .into();
+    assert_eq!(
+        sink.dispatch(None, None, &mut files_wire).await.unwrap(),
+        Acceptance::Accepted
+    );
+
+    // 4. Plain Spray-and-Wait `/chat` 10B -> must skip APRS CLA and go to TCPCL relay only.
+    let snw_dst: Eid = "dtn://n0coll/chat".parse().unwrap();
+    let snw_bldr = Builder::new(src_eid, snw_dst.clone())
+        .with_payload(std::borrow::Cow::Borrowed(b"snw-hello!"));
+    let snw_bldr = apply_routing_extensions(snw_bldr, Some(8), None, Some(4)).unwrap();
+    let mut snw_wire: Bytes = snw_bldr
+        .build(hardy_bpv7::creation_timestamp::CreationTimestamp::now())
+        .unwrap()
+        .1
+        .into();
+    assert_eq!(
+        sink.dispatch(None, None, &mut snw_wire).await.unwrap(),
+        Acceptance::Accepted
+    );
+
+    let tcp_fwd = timeout(Duration::from_secs(3), tcp_fwd_rx.recv())
+        .await
+        .expect("tcp snw forward timeout")
+        .expect("tcp channel");
+    assert_eq!(tcp_fwd, ("dtn://tcp-relay/".to_string(), snw_dst));
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        aprs_fwd_rx.try_recv().is_err(),
+        "oversized, non-/chat, and SnW bundles must never be forwarded to APRS CLA"
+    );
+
+    bpa.shutdown().await;
+}
+
+#[tokio::test]
+async fn rego_engine_evaluate_egress_resolves_aprs_kiss_cla_type_from_observed_cla() {
+    use dtnpm_core::cla_observer::ObservedCla;
+
+    let local_node: NodeId = "dtn://n0call-10/".parse().expect("local node");
+    let aprs_gw: NodeId = "dtn://aprs-gw/".parse().expect("aprs gw");
+    let aprs_gw_eid: Eid = "dtn://aprs-gw/".parse().expect("aprs gw eid");
+
+    let cfg = RegoRoutingConfig {
+        local_eid: "dtn://n0call-10/".to_string(),
+        node_eids: vec!["dtn://n0call-10/".to_string()],
+        callsign: Some("N0CALL-10".to_string()),
+        ..Default::default()
+    };
+    let module = Arc::new(RegoRoutingModule::with_config(cfg).expect("module"));
+
+    let (aprs_cla, _aprs_fwd_rx) = MockCla::new();
+    let observed_aprs = ObservedCla::wrap_with_aliases(
+        "aprs0",
+        "aprs-kiss",
+        vec!["APRS".to_string()],
+        aprs_cla.clone(),
+        module.engine().clone(),
+    );
+
+    let engine = module.engine().clone();
+    let bpa = Bpa::builder()
+        .node_ids([local_node].as_slice().try_into().unwrap())
+        .poll_channel_depth(NonZeroU64::new(16).unwrap().try_into().unwrap())
+        .cla("aprs0", observed_aprs, None, ClaInit::default())
+        .build()
+        .await
+        .expect("build BPA");
+
+    bpa.start(false).await;
+    aprs_cla.connect_peer(aprs_gw).await;
+
+    let eval = |dst: &str, payload: &[u8]| {
+        let (bundle, raw) = Builder::new(
+            "dtn://n0call-10/chat".parse().unwrap(),
+            dst.parse().unwrap(),
+        )
+        .with_payload(std::borrow::Cow::Borrowed(payload))
+        .build(hardy_bpv7::creation_timestamp::CreationTimestamp::now())
+        .unwrap();
+        let metadata = hardy_bpa::bundle::BundleMetadata::originated();
+        let reader = hardy_bpv7::reader::PlainReader {
+            blocks: &bundle.blocks,
+            source_data: &raw,
+        };
+        engine
+            .evaluate_egress_bundle(&bundle, &reader, &metadata, &aprs_gw_eid)
+            .expect("evaluate_egress_bundle")
+    };
+
+    // Valid `/chat` <= 67B -> FORWARD (contact_cla_type resolved to "aprs-kiss").
+    assert_eq!(eval("dtn://f4abc-7/chat", &[b'A'; 67]).action, "FORWARD");
+
+    // Oversized `/chat` (68B) -> SKIP via resolved "aprs-kiss" CLA guard.
+    assert_eq!(eval("dtn://f4abc-7/chat", &[b'B'; 68]).action, "SKIP");
+
+    // Empty `/chat` (0B) -> SKIP.
+    assert_eq!(eval("dtn://f4abc-7/chat", b"").action, "SKIP");
+
+    // Non-`/chat` service -> SKIP.
+    assert_eq!(eval("dtn://f4abc-7/files", b"small").action, "SKIP");
+
+    // Nested `/sub/chat` EID -> SKIP.
+    assert_eq!(eval("dtn://f4abc-7/sub/chat", b"nested").action, "SKIP");
+
+    bpa.shutdown().await;
+}

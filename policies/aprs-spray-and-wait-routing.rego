@@ -38,8 +38,12 @@ snw_destinations := {
 	"ipn:0.99.*",
 }
 
-# Leave empty (`set()`) to allow any non-blacklisted neighbor peer for SnW.
+# Leave empty (`set()`) to allow any non-blacklisted non-APRS neighbor peer for SnW.
 snw_relays := set()
+
+# Explicit allowlist of APRS CLA peer EIDs permitted for Spray-and-Wait replication.
+# Empty by default so opportunistic multi-copy replication never leaks onto APRS RF.
+aprs_snw_allowed_peers := set()
 
 relay_in_allowlist(peer, allowlist) if {
 	count(allowlist) == 0
@@ -71,6 +75,7 @@ routes contains {
 	some peer in input.peers
 	helpers.peer_allowed(peer, input.node)
 	not helpers.is_local_destination(peer.peer_eid, input.node)
+	helpers.peer_allowed_for_snw(peer, aprs_snw_allowed_peers)
 	relay_in_allowlist(peer, snw_relays)
 	some pattern in snw_destinations
 }
@@ -124,6 +129,7 @@ eligible_dest_peers := [peer |
 	helpers.peer_allowed(peer, input.node)
 	not helpers.is_local_destination(peer.peer_eid, input.node)
 	helpers.is_same_node(peer.peer_eid, input.bundle.destination)
+	helpers.peer_eligible_for_bundle(peer, input.bundle)
 ]
 
 eligible_aprs_peers := [peer |
@@ -134,6 +140,7 @@ eligible_aprs_peers := [peer |
 	helpers.peer_allowed(peer, input.node)
 	not helpers.is_local_destination(peer.peer_eid, input.node)
 	helpers.strict_target_matches_peer(strict_hop, peer.peer_eid)
+	helpers.peer_eligible_for_bundle(peer, input.bundle)
 	not peer_already_visited_or_delivered(peer)
 ]
 
@@ -141,6 +148,8 @@ eligible_snw_peers := [peer |
 	some peer in input.peers
 	helpers.peer_allowed(peer, input.node)
 	not helpers.is_local_destination(peer.peer_eid, input.node)
+	helpers.peer_allowed_for_snw(peer, aprs_snw_allowed_peers)
+	helpers.peer_eligible_for_bundle(peer, input.bundle)
 	relay_in_allowlist(peer, snw_relays)
 	not peer_already_visited_or_delivered(peer)
 ]
@@ -170,4 +179,6 @@ decide := {
 } else := {"action": "WAIT"} if {
 	quota := object.get(input.bundle, "spray_quota", null)
 	quota != null
+} else := {"action": "WAIT"} if {
+	helpers.fallback_targets_ineligible_aprs_peer(input)
 } else := {"action": "FALLBACK"}

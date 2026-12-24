@@ -1718,3 +1718,478 @@ fn recovered_hop_limit_only_drops_when_already_reached() {
     let drop_dec = suite.evaluate_ingress(&drop_input).expect("eval");
     assert_eq!(drop_dec.action, "DROP");
 }
+
+#[test]
+fn aprs_cla_routing_filters_chat_size_service_and_spray_and_wait() {
+    let suite = PolicySuite::compile(PolicySources::default()).expect("compile default");
+    let node = serde_json::json!({
+        "local_eid": "dtn://n0call-10/",
+        "node_eids": ["dtn://n0call-10/"],
+        "callsign": "N0CALL-10",
+        "blacklist_sources": [],
+        "supported_aliases": ["APRS", "TCPCL"],
+        "trapped_aliases": [],
+    });
+
+    for aprs_cla_type in ["aprs-kiss", "aprs"] {
+        let aprs_peer = serde_json::json!({
+            "peer_eid": "dtn://aprs-gw/",
+            "peer_id": 7,
+            "cla_name": "aprs0",
+            "cla_type": aprs_cla_type,
+            "cla_aliases": ["APRS", "2M"],
+        });
+        let tcp_peer = serde_json::json!({
+            "peer_eid": "dtn://tcp-relay/",
+            "peer_id": 8,
+            "cla_name": "tcp0",
+            "cla_type": "tcpclv4",
+            "cla_aliases": ["TCPCL"],
+        });
+
+        // 1. `/chat` bundle <= 67 bytes (including exact 67B boundary) routes to APRS peer via APRS alias.
+        for plen in [1usize, 42, 67] {
+            let dec = suite
+                .evaluate_rib_decide(&serde_json::json!({
+                    "bundle": {
+                        "source": "dtn://n0call-10/chat",
+                        "destination": "dtn://f4abc-7/chat",
+                        "payload_len": plen,
+                        "aprs_active_alias": "APRS",
+                        "treb_visited_nodes": [],
+                        "delivered_peers": [],
+                    },
+                    "peers": [aprs_peer.clone(), tcp_peer.clone()],
+                    "node": node,
+                }))
+                .expect("eval chat <= 67B")
+                .expect("Some(decide)");
+            assert_eq!(
+                dec.action, "FORWARD",
+                "cla_type={aprs_cla_type} plen={plen}"
+            );
+            assert_eq!(dec.next_hop.as_deref(), Some("dtn://aprs-gw/"));
+            assert_eq!(dec.peer_id, Some(7));
+        }
+
+        // 2. `/chat` bundle > 67 bytes (68B) must NOT select the APRS peer (waits when only APRS peer matches).
+        let oversized_wait = suite
+            .evaluate_rib_decide(&serde_json::json!({
+                "bundle": {
+                    "source": "dtn://n0call-10/chat",
+                    "destination": "dtn://f4abc-7/chat",
+                    "payload_len": 68,
+                    "aprs_active_alias": "APRS",
+                    "treb_visited_nodes": [],
+                    "delivered_peers": [],
+                },
+                "peers": [aprs_peer.clone(), tcp_peer.clone()],
+                "node": node,
+            }))
+            .expect("eval chat > 67B")
+            .expect("Some(decide)");
+        assert_eq!(
+            oversized_wait.action, "WAIT",
+            "oversized >67B /chat must not select {aprs_cla_type} peer"
+        );
+
+        // 2b. Oversized `/chat` bundle falls back to a non-APRS peer advertising the same alias if present.
+        let tcp_aprs_relay = serde_json::json!({
+            "peer_eid": "dtn://tcp-aprs-relay/",
+            "peer_id": 9,
+            "cla_name": "tcp1",
+            "cla_type": "tcpclv4",
+            "cla_aliases": ["TCPCL", "APRS"],
+        });
+        let oversized_fallback = suite
+            .evaluate_rib_decide(&serde_json::json!({
+                "bundle": {
+                    "source": "dtn://n0call-10/chat",
+                    "destination": "dtn://f4abc-7/chat",
+                    "payload_len": 68,
+                    "aprs_active_alias": "APRS",
+                    "treb_visited_nodes": [],
+                    "delivered_peers": [],
+                },
+                "peers": [aprs_peer.clone(), tcp_aprs_relay.clone()],
+                "node": node,
+            }))
+            .expect("eval oversized fallback")
+            .expect("Some(decide)");
+        assert_eq!(oversized_fallback.action, "FORWARD");
+        assert_eq!(
+            oversized_fallback.next_hop.as_deref(),
+            Some("dtn://tcp-aprs-relay/")
+        );
+
+        // 3. Non-`/chat` bundles (`/files`, `/echo`) <= 67B must NOT select the APRS peer.
+        for non_chat_dest in [
+            "dtn://f4abc-7/files",
+            "dtn://f4abc-7/echo",
+            "dtn://f4abc-7/chat2",
+        ] {
+            let dec = suite
+                .evaluate_rib_decide(&serde_json::json!({
+                    "bundle": {
+                        "source": "dtn://n0call-10/app",
+                        "destination": non_chat_dest,
+                        "payload_len": 16,
+                        "aprs_active_alias": "APRS",
+                        "treb_visited_nodes": [],
+                        "delivered_peers": [],
+                    },
+                    "peers": [aprs_peer.clone()],
+                    "node": node,
+                }))
+                .expect("eval non-chat")
+                .expect("Some(decide)");
+            assert_eq!(
+                dec.action, "WAIT",
+                "non-/chat destination {non_chat_dest} must not select {aprs_cla_type} peer"
+            );
+        }
+
+        // 4. Plain Spray-and-Wait bundle excludes the APRS peer by default (even for `/chat` <= 67B).
+        let snw_only_aprs = suite
+            .evaluate_rib_decide(&serde_json::json!({
+                "bundle": {
+                    "source": "dtn://n0call-10/chat",
+                    "destination": "dtn://f4abc-7/chat",
+                    "payload_len": 20,
+                    "spray_quota": 4,
+                    "treb_visited_nodes": [],
+                    "delivered_peers": [],
+                },
+                "peers": [aprs_peer.clone()],
+                "node": node,
+            }))
+            .expect("eval snw only aprs")
+            .expect("Some(decide)");
+        assert_eq!(
+            snw_only_aprs.action, "WAIT",
+            "SnW must exclude {aprs_cla_type} peer by default"
+        );
+
+        // 4b. Spray-and-Wait with both APRS and TCPCL peers picks the TCPCL peer, skipping APRS.
+        let snw_prefers_tcp = suite
+            .evaluate_rib_decide(&serde_json::json!({
+                "bundle": {
+                    "source": "dtn://n0call-10/chat",
+                    "destination": "dtn://f4abc-7/chat",
+                    "payload_len": 20,
+                    "spray_quota": 4,
+                    "treb_visited_nodes": [],
+                    "delivered_peers": [],
+                },
+                "peers": [aprs_peer.clone(), tcp_peer.clone()],
+                "node": node,
+            }))
+            .expect("eval snw prefers tcp")
+            .expect("Some(decide)");
+        assert_eq!(snw_prefers_tcp.action, "FORWARD");
+        assert_eq!(
+            snw_prefers_tcp.next_hop.as_deref(),
+            Some("dtn://tcp-relay/")
+        );
+
+        // 5. Fallback static route targeting an APRS CLA peer allows `/chat` <= 67B and blocks >67B or `/files`.
+        let fb_ok = suite
+            .evaluate_rib_decide(&serde_json::json!({
+                "bundle": {
+                    "source": "dtn://n0call-10/chat",
+                    "destination": "dtn://f4abc-7/chat",
+                    "payload_len": 67,
+                },
+                "peers": [aprs_peer.clone()],
+                "fallback": {
+                    "peer_id": 7,
+                    "next_hop": "dtn://aprs-gw/",
+                    "cla_type": aprs_cla_type,
+                },
+                "node": node,
+            }))
+            .expect("eval fallback ok")
+            .expect("Some(decide)");
+        assert_eq!(fb_ok.action, "FALLBACK");
+
+        let fb_oversized = suite
+            .evaluate_rib_decide(&serde_json::json!({
+                "bundle": {
+                    "source": "dtn://n0call-10/chat",
+                    "destination": "dtn://f4abc-7/chat",
+                    "payload_len": 68,
+                },
+                "peers": [aprs_peer.clone()],
+                "fallback": {
+                    "peer_id": 7,
+                    "next_hop": "dtn://aprs-gw/",
+                    "cla_type": aprs_cla_type,
+                },
+                "node": node,
+            }))
+            .expect("eval fallback oversized")
+            .expect("Some(decide)");
+        assert_eq!(fb_oversized.action, "WAIT");
+
+        let fb_non_chat = suite
+            .evaluate_rib_decide(&serde_json::json!({
+                "bundle": {
+                    "source": "dtn://n0call-10/files",
+                    "destination": "dtn://f4abc-7/files",
+                    "payload_len": 12,
+                },
+                "peers": [aprs_peer.clone()],
+                "fallback": {
+                    "peer_id": 7,
+                    "next_hop": "dtn://aprs-gw/",
+                    "cla_type": aprs_cla_type,
+                },
+                "node": node,
+            }))
+            .expect("eval fallback non-chat")
+            .expect("Some(decide)");
+        assert_eq!(fb_non_chat.action, "WAIT");
+    }
+}
+
+#[test]
+fn aprs_cla_snw_explicit_allowlist_and_egress_defense_in_depth() {
+    // Explicit SnW allowlist policy permits APRS CLA peer for `/chat` <= 67B only.
+    let custom_routing = dtnpm_mod_rego_routing::policy::EMBEDDED_ROUTING_REGO.replace(
+        "aprs_snw_allowed_peers := set()",
+        "aprs_snw_allowed_peers := {\"dtn://aprs-gw/\"}",
+    );
+    let suite = PolicySuite::compile(
+        PolicySources::default()
+            .with_all_overrides(None, None, Some(&custom_routing))
+            .expect("override"),
+    )
+    .expect("compile allowlist policy");
+
+    let node = serde_json::json!({
+        "local_eid": "dtn://n0call-10/",
+        "node_eids": ["dtn://n0call-10/"],
+        "callsign": "N0CALL-10",
+        "blacklist_sources": [],
+    });
+    let aprs_peer = serde_json::json!({
+        "peer_eid": "dtn://aprs-gw/",
+        "peer_id": 7,
+        "cla_name": "aprs0",
+        "cla_type": "aprs-kiss",
+        "cla_aliases": ["APRS"],
+    });
+
+    let allow_chat = suite
+        .evaluate_rib_decide(&serde_json::json!({
+            "bundle": {
+                "source": "dtn://n0call-10/chat",
+                "destination": "dtn://f4abc-7/chat",
+                "payload_len": 30,
+                "spray_quota": 4,
+            },
+            "peers": [aprs_peer.clone()],
+            "node": node,
+        }))
+        .expect("eval allowlisted snw chat")
+        .expect("Some(decide)");
+    assert_eq!(allow_chat.action, "FORWARD");
+    assert_eq!(allow_chat.next_hop.as_deref(), Some("dtn://aprs-gw/"));
+
+    // Even when allowlisted for SnW, `/files` or >67B must still be excluded from APRS CLA.
+    let block_files = suite
+        .evaluate_rib_decide(&serde_json::json!({
+            "bundle": {
+                "source": "dtn://n0call-10/files",
+                "destination": "dtn://f4abc-7/files",
+                "payload_len": 30,
+                "spray_quota": 4,
+            },
+            "peers": [aprs_peer.clone()],
+            "node": node,
+        }))
+        .expect("eval allowlisted snw files")
+        .expect("Some(decide)");
+    assert_eq!(block_files.action, "WAIT");
+
+    // Defense-in-depth egress guard in `egress.rego`.
+    let default_suite = PolicySuite::compile(PolicySources::default()).expect("default suite");
+    let mut chat_67 = base_bundle("dtn://n0call-10/chat", "dtn://f4abc-7/chat", vec![]);
+    chat_67["payload_len"] = serde_json::json!(67);
+    let eg_ok = default_suite
+        .evaluate_egress(&serde_json::json!({
+            "bundle": chat_67,
+            "node": base_node(),
+            "current_dtn_time_ms": 2000,
+            "contact": {
+                "peer_eid": "dtn://aprs-gw/",
+                "cla_type": "aprs-kiss",
+                "is_broadcast": false,
+            }
+        }))
+        .expect("eval egress ok");
+    assert_eq!(eg_ok.action, "FORWARD");
+
+    let mut chat_68 = base_bundle("dtn://n0call-10/chat", "dtn://f4abc-7/chat", vec![]);
+    chat_68["payload_len"] = serde_json::json!(68);
+    let eg_big = default_suite
+        .evaluate_egress(&serde_json::json!({
+            "bundle": chat_68,
+            "node": base_node(),
+            "current_dtn_time_ms": 2000,
+            "contact": {
+                "peer_eid": "dtn://aprs-gw/",
+                "cla_type": "aprs-kiss",
+                "is_broadcast": false,
+            }
+        }))
+        .expect("eval egress oversized");
+    assert_eq!(eg_big.action, "SKIP");
+
+    let mut files_10 = base_bundle("dtn://n0call-10/files", "dtn://f4abc-7/files", vec![]);
+    files_10["payload_len"] = serde_json::json!(10);
+    let eg_files = default_suite
+        .evaluate_egress(&serde_json::json!({
+            "bundle": files_10,
+            "node": base_node(),
+            "current_dtn_time_ms": 2000,
+            "contact": {
+                "peer_eid": "dtn://aprs-gw/",
+                "cla_type": "aprs-kiss",
+                "is_broadcast": false,
+            }
+        }))
+        .expect("eval egress files");
+    assert_eq!(eg_files.action, "SKIP");
+
+    // Combined `aprs-spray-and-wait-routing.rego` policy also excludes APRS CLA from SnW by default.
+    let combined_rego = include_str!("../policies/aprs-spray-and-wait-routing.rego");
+    let combined_suite = PolicySuite::compile(
+        PolicySources::default()
+            .with_all_overrides(None, None, Some(combined_rego))
+            .expect("override combined"),
+    )
+    .expect("compile combined");
+    let combined_routes = combined_suite
+        .evaluate_routing(&serde_json::json!({
+            "node": node,
+            "peers": [aprs_peer.clone()],
+        }))
+        .expect("eval combined routes");
+    assert!(
+        combined_routes
+            .iter()
+            .all(|r| r.action != "FORWARD_REPLICATE"),
+        "combined routing must exclude APRS CLA from SnW FORWARD_REPLICATE routes by default"
+    );
+    let combined_snw = combined_suite
+        .evaluate_rib_decide(&serde_json::json!({
+            "bundle": {
+                "source": "dtn://n0call-10/chat",
+                "destination": "dtn://dest-node/chat",
+                "payload_len": 20,
+                "spray_quota": 4,
+            },
+            "peers": [aprs_peer],
+            "node": node,
+        }))
+        .expect("eval combined snw")
+        .expect("Some(decide)");
+    assert_eq!(combined_snw.action, "WAIT");
+}
+
+#[test]
+fn aprs_chat_eligibility_rejects_zero_payload_and_nested_or_non_dtn_chat_eids() {
+    let suite = PolicySuite::compile(PolicySources::default()).expect("default suite");
+    let node = serde_json::json!({
+        "local_eid": "dtn://n0call-10/",
+        "node_eids": ["dtn://n0call-10/"],
+        "callsign": "N0CALL-10",
+        "blacklist_sources": [],
+    });
+    let aprs_peer = serde_json::json!({
+        "peer_eid": "dtn://aprs-gw/",
+        "peer_id": 7,
+        "cla_name": "aprs0",
+        "cla_type": "aprs-kiss",
+        "cla_aliases": ["APRS"],
+    });
+
+    // 1. payload_len == 0 must be rejected in both RIB decide and egress.
+    let zero_rib = suite
+        .evaluate_rib_decide(&serde_json::json!({
+            "bundle": {
+                "source": "dtn://n0call-10/chat",
+                "destination": "dtn://f4abc-7/chat",
+                "payload_len": 0,
+                "aprs_active_alias": "APRS",
+            },
+            "peers": [aprs_peer.clone()],
+            "node": node,
+        }))
+        .expect("eval zero payload rib")
+        .expect("Some(decide)");
+    assert_eq!(zero_rib.action, "WAIT");
+
+    let mut zero_egress_bundle = base_bundle("dtn://n0call-10/chat", "dtn://f4abc-7/chat", vec![]);
+    zero_egress_bundle["payload_len"] = serde_json::json!(0);
+    let zero_egress = suite
+        .evaluate_egress(&serde_json::json!({
+            "bundle": zero_egress_bundle,
+            "node": base_node(),
+            "current_dtn_time_ms": 2000,
+            "contact": {
+                "peer_eid": "dtn://aprs-gw/",
+                "cla_type": "aprs-kiss",
+                "is_broadcast": false,
+            }
+        }))
+        .expect("eval zero payload egress");
+    assert_eq!(zero_egress.action, "SKIP");
+
+    // 2. Nested `dtn://f4abc-7/sub/chat`, empty-node `dtn:///chat`, and non-dtn `/chat` EIDs
+    //    must all be rejected even when payload_len is within 1..=67.
+    for invalid_dest in [
+        "dtn://f4abc-7/sub/chat",
+        "dtn:///chat",
+        "ipn:0.1.0/chat",
+        "dtn://f4abc-7/chat/extra",
+    ] {
+        let rib_dec = suite
+            .evaluate_rib_decide(&serde_json::json!({
+                "bundle": {
+                    "source": "dtn://n0call-10/chat",
+                    "destination": invalid_dest,
+                    "payload_len": 12,
+                    "aprs_active_alias": "APRS",
+                },
+                "peers": [aprs_peer.clone()],
+                "node": node,
+            }))
+            .expect("eval invalid dest rib")
+            .expect("Some(decide)");
+        assert_eq!(
+            rib_dec.action, "WAIT",
+            "RIB must reject non-canonical chat destination '{invalid_dest}'"
+        );
+
+        let mut eg_bundle = base_bundle("dtn://n0call-10/chat", invalid_dest, vec![]);
+        eg_bundle["payload_len"] = serde_json::json!(12);
+        let eg_dec = suite
+            .evaluate_egress(&serde_json::json!({
+                "bundle": eg_bundle,
+                "node": base_node(),
+                "current_dtn_time_ms": 2000,
+                "contact": {
+                    "peer_eid": "dtn://aprs-gw/",
+                    "cla_type": "aprs-kiss",
+                    "is_broadcast": false,
+                }
+            }))
+            .expect("eval invalid dest egress");
+        assert_eq!(
+            eg_dec.action, "SKIP",
+            "egress must skip non-canonical chat destination '{invalid_dest}'"
+        );
+    }
+}

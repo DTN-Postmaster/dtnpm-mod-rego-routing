@@ -678,7 +678,7 @@ impl RegoRoutingEngine {
     /// Registers canonical APRS aliases for a CLA (`cla_name`, `cla_type`) and updates
     /// any currently connected neighbor peers on that CLA.
     pub fn register_cla_aliases(&self, cla_name: &str, cla_type: &str, aliases: &[String]) {
-        let canonical = dtnpm_core::config::cla::canonical_cla_aliases(cla_type, aliases);
+        let canonical = canonical_cla_aliases_with_aprs(cla_type, aliases);
         let (reconcile_notify, rib_notify) = {
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
             guard
@@ -742,6 +742,7 @@ impl RegoRoutingEngine {
         for builtin in dtnpm_core::config::cla::BUILTIN_CLA_TRANSPORT_ALIASES {
             set.insert((*builtin).to_string());
         }
+        set.insert("APRS".to_string());
         for aliases in guard.cla_aliases.values() {
             for a in aliases {
                 let t = a.trim();
@@ -770,10 +771,11 @@ impl RegoRoutingEngine {
     ) {
         let notify = {
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-            let cla_aliases =
-                guard.cla_aliases.get(cla_name).cloned().unwrap_or_else(|| {
-                    dtnpm_core::config::cla::canonical_cla_aliases(cla_type, &[])
-                });
+            let cla_aliases = guard
+                .cla_aliases
+                .get(cla_name)
+                .cloned()
+                .unwrap_or_else(|| canonical_cla_aliases_with_aprs(cla_type, &[]));
             let key = (cla_name.to_string(), cla_addr.to_string());
             if peer_eids.is_empty() {
                 guard.peers.remove(&key);
@@ -858,6 +860,18 @@ impl RegoRoutingEngine {
         &self,
         bundle: &hardy_bpa::bundle::Bundle,
         connected_peers: &[(NodeId, u32)],
+    ) -> Result<Option<RibDecision>, RegoRoutingError> {
+        self.evaluate_rib_decide_with_fallback(bundle, connected_peers, None)
+    }
+
+    /// Evaluates per-bundle `data.dtn.routing.decide` for `RegoRib::decide`, optionally
+    /// exposing the `DefaultRib` fallback forward target so Rego can filter ineligible CLAs
+    /// (such as APRS KISS links for non-`/chat` or `> 67`-byte bundles) before falling back.
+    pub fn evaluate_rib_decide_with_fallback(
+        &self,
+        bundle: &hardy_bpa::bundle::Bundle,
+        connected_peers: &[(NodeId, u32)],
+        fallback_forward: Option<(u32, &Eid)>,
     ) -> Result<Option<RibDecision>, RegoRoutingError> {
         let bundle_id_str = bundle.bpv7.primary.id.to_string();
         let canonical_id = canonical_bundle_key(&bundle.bpv7);
@@ -991,6 +1005,21 @@ impl RegoRoutingEngine {
             .as_ref()
             .map(ToString::to_string);
 
+        let fallback_json = fallback_forward.map(|(fb_peer_id, fb_next_hop)| {
+            let matched = peers_json.iter().find(|p| {
+                p.get("peer_id")
+                    .and_then(|v| v.as_u64())
+                    .is_some_and(|pid| pid == u64::from(fb_peer_id))
+            });
+            serde_json::json!({
+                "peer_id": fb_peer_id,
+                "next_hop": fb_next_hop.to_string(),
+                "cla_name": matched.and_then(|m| m.get("cla_name")).and_then(|v| v.as_str()).unwrap_or(""),
+                "cla_type": matched.and_then(|m| m.get("cla_type")).and_then(|v| v.as_str()).unwrap_or(""),
+                "cla_aliases": matched.and_then(|m| m.get("cla_aliases")).cloned().unwrap_or_else(|| serde_json::json!([])),
+            })
+        });
+
         let input = serde_json::json!({
             "bundle": {
                 "id": bundle_id_str,
@@ -1012,6 +1041,7 @@ impl RegoRoutingEngine {
                 "spray_quota": spray_quota,
             },
             "peers": peers_json,
+            "fallback": fallback_json,
             "heard": self.heard_json(),
             "node": build_routing_node_json(&config, &blacklist_sources, &supported_aliases, &group_members),
             "current_dtn_time_ms": DtnTime::now().millisecs(),
@@ -1525,18 +1555,40 @@ impl RegoRoutingEngine {
         next_hop: &Eid,
     ) -> Result<RegoDecision, RegoRoutingError> {
         let canonical_id = canonical_bundle_key(bundle);
-        let (suite, config, tracked_quota, supported_aliases) = {
+        let next_hop_str = next_hop.to_string();
+        let next_hop_norm = resolve_next_hop_eid(&next_hop_str);
+        let (suite, config, tracked_quota, supported_aliases, contact_cla_type) = {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
             let supported_aliases = effective_supported_aliases(
                 &guard.config,
                 &guard.cla_aliases,
                 &guard.group_members,
             );
+            let mut matched_types: BTreeSet<&str> = BTreeSet::new();
+            for peer in guard.peers.values().flatten() {
+                if !peer.cla_type.is_empty()
+                    && (peer.peer_eid == next_hop_str
+                        || (next_hop_norm.is_some()
+                            && resolve_next_hop_eid(&peer.peer_eid) == next_hop_norm))
+                {
+                    matched_types.insert(peer.cla_type.as_str());
+                }
+            }
+            let contact_cla_type = if matched_types.len() == 1 {
+                matched_types
+                    .into_iter()
+                    .next()
+                    .unwrap_or("bpa")
+                    .to_string()
+            } else {
+                "bpa".to_string()
+            };
             (
                 guard.suite.clone(),
                 guard.config.clone(),
                 guard.spray_tracker.get(&canonical_id),
                 supported_aliases,
+                contact_cla_type,
             )
         };
 
@@ -1565,8 +1617,8 @@ impl RegoRoutingEngine {
             "current_dtn_time_ms": DtnTime::now().millisecs(),
             "heard": self.heard_json(),
             "contact": {
-                "peer_eid": next_hop.to_string(),
-                "cla_type": "bpa",
+                "peer_eid": next_hop_str,
+                "cla_type": contact_cla_type,
                 "is_broadcast": false,
                 "held_bundle_ids": Vec::<String>::new(),
             }
@@ -2037,6 +2089,12 @@ pub fn build_bundle_json<'a>(
         }
     }
 
+    let payload_len = bundle
+        .blocks
+        .get(&1)
+        .map(|b| b.data.end.saturating_sub(b.data.start))
+        .unwrap_or(0);
+
     serde_json::json!({
         "primary": {
             "source": bundle.primary.id.source.to_string(),
@@ -2053,8 +2111,23 @@ pub fn build_bundle_json<'a>(
                 "is_admin_record": bundle.primary.flags.is_admin_record,
             },
         },
+        "payload_len": payload_len,
         "extension_blocks": extension_blocks,
     })
+}
+
+fn canonical_cla_aliases_with_aprs(cla_type: &str, configured: &[String]) -> Vec<String> {
+    let mut set: BTreeSet<String> =
+        dtnpm_core::config::cla::canonical_cla_aliases(cla_type, configured)
+            .into_iter()
+            .collect();
+    if matches!(
+        cla_type.trim().to_ascii_lowercase().as_str(),
+        "aprs-kiss" | "aprs"
+    ) {
+        set.insert("APRS".to_string());
+    }
+    set.into_iter().collect()
 }
 
 fn effective_supported_aliases(

@@ -96,7 +96,15 @@ impl Rib for RegoRib {
         }
 
         let connected_peers = self.connected_peers_snapshot();
-        let rego_decision = match self.engine.evaluate_rib_decide(bundle, &connected_peers) {
+        let fallback_forward = match &default_decision.action {
+            Some(DispatchAction::Forward { peer, next_hop, .. }) => Some((*peer, next_hop)),
+            _ => None,
+        };
+        let rego_decision = match self.engine.evaluate_rib_decide_with_fallback(
+            bundle,
+            &connected_peers,
+            fallback_forward,
+        ) {
             Ok(Some(dec)) => dec,
             Ok(None) => {
                 if let Some(fallback) = default_decision.action {

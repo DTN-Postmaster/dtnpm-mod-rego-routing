@@ -476,3 +476,64 @@ is_storm_or_loop(bundle, node) if {
 peer_allowed(peer, node) if {
 	not is_source_blacklisted(peer.peer_eid, node)
 }
+
+# Extracts the bundle destination EID from either `dtn.routing` (`bundle.destination`)
+# or `dtn.ingress` / `dtn.egress` (`bundle.primary.destination`) inputs.
+bundle_destination(bundle) := dest if {
+	dest := bundle.destination
+	is_string(dest)
+} else := dest if {
+	dest := bundle.primary.destination
+	is_string(dest)
+}
+
+# Returns true when a peer or contact uses an APRS KISS CLA (`aprs-kiss` or `aprs`).
+is_aprs_cla(peer_or_contact) if {
+	cla_type := lower(object.get(peer_or_contact, "cla_type", ""))
+	cla_type in {"aprs-kiss", "aprs"}
+}
+
+# Returns true when `bundle` is eligible for APRS 1.01 messaging:
+# destination strictly matches `dtn://<non-empty-node>/chat` and payload fits within 67 bytes (1..=67).
+is_aprs_chat_eligible(bundle) if {
+	dest := bundle_destination(bundle)
+	startswith(dest, "dtn://")
+	parts := split(trim_prefix(dest, "dtn://"), "/")
+	count(parts) == 2
+	parts[0] != ""
+	parts[1] == "chat"
+	plen := object.get(bundle, "payload_len", -1)
+	is_number(plen)
+	plen > 0
+	plen <= constants.aprs_max_message_len
+}
+
+# Returns true when `peer` is eligible to carry `bundle` given CLA constraints.
+# Non-APRS CLAs are unrestricted; APRS CLA peers only admit `/chat` bundles <= 67 bytes.
+peer_eligible_for_bundle(peer, _bundle) if {
+	not is_aprs_cla(peer)
+}
+
+peer_eligible_for_bundle(peer, bundle) if {
+	is_aprs_cla(peer)
+	is_aprs_chat_eligible(bundle)
+}
+
+# Returns true when `peer` is allowed for Spray-and-Wait replication given `aprs_allowlist`.
+# Non-APRS CLAs are unrestricted; APRS CLA peers must appear in `aprs_allowlist`.
+peer_allowed_for_snw(peer, _aprs_allowlist) if {
+	not is_aprs_cla(peer)
+}
+
+peer_allowed_for_snw(peer, aprs_allowlist) if {
+	is_aprs_cla(peer)
+	peer.peer_eid in aprs_allowlist
+}
+
+# Returns true when `input_doc.fallback` targets an APRS CLA for a bundle ineligible for APRS RF.
+fallback_targets_ineligible_aprs_peer(input_doc) if {
+	fb := object.get(input_doc, "fallback", null)
+	fb != null
+	is_aprs_cla(fb)
+	not is_aprs_chat_eligible(input_doc.bundle)
+}
