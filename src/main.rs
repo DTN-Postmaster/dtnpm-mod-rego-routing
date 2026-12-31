@@ -99,6 +99,7 @@ async fn main() -> anyhow::Result<()> {
     config.web = Some(WebConfig {
         address: args.listen,
         static_dir: dtnpm_core::config::default_web_static_dir(),
+        ..Default::default()
     });
     if let Some(dir) = args.data_dir {
         config.storage.in_memory = false;
