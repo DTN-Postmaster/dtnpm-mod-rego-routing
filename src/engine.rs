@@ -1,11 +1,12 @@
 //! Core stateful Rego routing evaluation engine shared between Hardy BPA filters
 //! and the DTN Postmaster REST/SQLite administration plane.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
+use dtnpm_core::bounded::{BoundedSet, BoundedVecDeque};
 use hardy_bpa::bundle::BundleMetadata;
 use hardy_bpa::cla::ClaAddress;
 use hardy_bpa::routing::RouteAction;
@@ -177,17 +178,15 @@ pub fn validate_eid_pattern(pattern: &str) -> Result<String, RegoRoutingError> {
 }
 
 struct BoundedSeenCache {
-    order: VecDeque<String>,
+    order: BoundedVecDeque<String>,
     set: HashSet<String>,
-    cap: usize,
 }
 
 impl BoundedSeenCache {
     fn new(cap: usize) -> Self {
         Self {
-            order: VecDeque::new(),
+            order: BoundedVecDeque::new(cap.max(16)),
             set: HashSet::new(),
-            cap: cap.max(16),
         }
     }
 
@@ -195,28 +194,10 @@ impl BoundedSeenCache {
         if self.set.contains(&key) {
             return;
         }
-        if self.order.len() >= self.cap
-            && let Some(oldest) = self.order.pop_front()
-        {
+        if let Some(oldest) = self.order.push_back_evicting_oldest(key.clone()) {
             self.set.remove(&oldest);
         }
-        self.set.insert(key.clone());
-        self.order.push_back(key);
-    }
-
-    fn contains(&self, key: &str) -> bool {
-        self.set.contains(key)
-    }
-
-    fn remove(&mut self, key: &str) -> bool {
-        if self.set.remove(key) {
-            if let Some(pos) = self.order.iter().position(|k| k == key) {
-                self.order.remove(pos);
-            }
-            true
-        } else {
-            false
-        }
+        self.set.insert(key);
     }
 
     fn snapshot(&self) -> Vec<String> {
@@ -225,17 +206,15 @@ impl BoundedSeenCache {
 }
 
 struct BoundedSprayTracker {
-    order: VecDeque<String>,
+    order: BoundedVecDeque<String>,
     quotas: HashMap<String, u32>,
-    cap: usize,
 }
 
 impl BoundedSprayTracker {
     fn new(cap: usize) -> Self {
         Self {
-            order: VecDeque::new(),
+            order: BoundedVecDeque::new(cap.max(16)),
             quotas: HashMap::new(),
-            cap: cap.max(16),
         }
     }
 
@@ -244,41 +223,33 @@ impl BoundedSprayTracker {
     }
 
     fn set(&mut self, key: String, quota: u32) {
-        if !self.quotas.contains_key(&key) {
-            if self.order.len() >= self.cap
-                && let Some(oldest) = self.order.pop_front()
-            {
-                self.quotas.remove(&oldest);
-            }
-            self.order.push_back(key.clone());
+        if !self.quotas.contains_key(&key)
+            && let Some(oldest) = self.order.push_back_evicting_oldest(key.clone())
+        {
+            self.quotas.remove(&oldest);
         }
         self.quotas.insert(key, quota);
     }
 }
 
 struct BoundedDeliveredPeers {
-    order: VecDeque<String>,
+    order: BoundedVecDeque<String>,
     peers: HashMap<String, HashSet<String>>,
-    cap: usize,
 }
 
 impl BoundedDeliveredPeers {
     fn new(cap: usize) -> Self {
         Self {
-            order: VecDeque::new(),
+            order: BoundedVecDeque::new(cap.max(16)),
             peers: HashMap::new(),
-            cap: cap.max(16),
         }
     }
 
     fn insert(&mut self, key: String, peer_eid: String) -> bool {
-        if !self.peers.contains_key(&key) {
-            if self.order.len() >= self.cap
-                && let Some(oldest) = self.order.pop_front()
-            {
-                self.peers.remove(&oldest);
-            }
-            self.order.push_back(key.clone());
+        if !self.peers.contains_key(&key)
+            && let Some(oldest) = self.order.push_back_evicting_oldest(key.clone())
+        {
+            self.peers.remove(&oldest);
         }
         self.peers.entry(key).or_default().insert(peer_eid)
     }
@@ -319,9 +290,9 @@ struct RegoRoutingState {
     seen_cache: BoundedSeenCache,
     spray_tracker: BoundedSprayTracker,
     delivered_peers: BoundedDeliveredPeers,
-    delivered_local: BoundedSeenCache,
-    pending_retained_wake: BoundedSeenCache,
-    decision_log: VecDeque<DecisionAuditEntry>,
+    delivered_local: BoundedSet<String>,
+    pending_retained_wake: BoundedSet<String>,
+    decision_log: BoundedVecDeque<DecisionAuditEntry>,
     next_audit_id: u64,
     route_tx: Option<tokio::sync::mpsc::Sender<DynamicRouteCommand>>,
     peers: HashMap<(String, String), Vec<NeighborPeer>>,
@@ -407,6 +378,7 @@ impl RegoRoutingEngine {
         let suite = PolicySuite::compile(sources)?;
         let seen_cap = config.max_seen_cache;
         let spray_cap = config.max_spray_tracker;
+        let audit_cap = config.max_audit_entries.max(10);
 
         Ok(Self {
             state: Arc::new(RwLock::new(RegoRoutingState {
@@ -416,9 +388,9 @@ impl RegoRoutingEngine {
                 seen_cache: BoundedSeenCache::new(seen_cap),
                 spray_tracker: BoundedSprayTracker::new(spray_cap),
                 delivered_peers: BoundedDeliveredPeers::new(seen_cap),
-                delivered_local: BoundedSeenCache::new(spray_cap),
-                pending_retained_wake: BoundedSeenCache::new(seen_cap),
-                decision_log: VecDeque::new(),
+                delivered_local: BoundedSet::new(spray_cap.max(16)),
+                pending_retained_wake: BoundedSet::new(seen_cap.max(16)),
+                decision_log: BoundedVecDeque::new(audit_cap),
                 next_audit_id: 1,
                 route_tx: None,
                 peers: HashMap::new(),
@@ -625,9 +597,9 @@ impl RegoRoutingEngine {
                 guard.delivered_peers.insert(key, peer);
             }
 
-            guard.delivered_local = BoundedSeenCache::new(max_spray);
+            guard.delivered_local = BoundedSet::new(max_spray.max(16));
             for key in snapshot.delivered_local {
-                guard.delivered_local.insert(key);
+                guard.delivered_local.insert_evicting(key);
             }
 
             let next_id = audit_entries
@@ -637,7 +609,10 @@ impl RegoRoutingEngine {
                 .unwrap_or(0)
                 .saturating_add(1);
             guard.next_audit_id = next_id.max(1);
-            guard.decision_log = VecDeque::from(audit_entries);
+            guard.decision_log = BoundedVecDeque::new(max_audit.max(10));
+            for entry in audit_entries.into_iter().rev() {
+                guard.decision_log.push_back_evicting_oldest(entry);
+            }
         }
 
         let mut store_guard = self
@@ -1435,7 +1410,7 @@ impl RegoRoutingEngine {
         let key = canonical_bundle_key(bundle);
         let max_spray = {
             let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-            guard.delivered_local.insert(key.clone());
+            guard.delivered_local.insert_evicting(key.clone());
             guard.config.max_spray_tracker
         };
         if let Some(store) = self.current_working_store() {
@@ -1654,7 +1629,9 @@ impl RegoRoutingEngine {
                 }
             }
             let rib_notify = if (newly_delivered && is_retained_mode) || persist_quota.is_some() {
-                guard.pending_retained_wake.insert(canonical_id.clone());
+                guard
+                    .pending_retained_wake
+                    .insert_evicting(canonical_id.clone());
                 Some(guard.bump_policy_version().1)
             } else {
                 None
@@ -1704,7 +1681,7 @@ impl RegoRoutingEngine {
     /// Returns recent Rego policy evaluation records ordered newest first.
     pub fn decision_log(&self) -> Vec<DecisionAuditEntry> {
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-        guard.decision_log.iter().cloned().collect()
+        guard.decision_log.iter().rev().cloned().collect()
     }
 
     /// Clears the in-memory and persisted decision audit ring buffer.
@@ -1766,10 +1743,6 @@ fn push_audit_locked(
     reason: &str,
     route_key: Option<String>,
 ) -> DecisionAuditEntry {
-    let cap = state.config.max_audit_entries.max(10);
-    while state.decision_log.len() >= cap {
-        state.decision_log.pop_back();
-    }
     let id = state.next_audit_id;
     state.next_audit_id = state.next_audit_id.saturating_add(1);
     let entry = DecisionAuditEntry {
@@ -1784,7 +1757,7 @@ fn push_audit_locked(
         reason: reason.to_string(),
         route_key,
     };
-    state.decision_log.push_front(entry.clone());
+    state.decision_log.push_back_evicting_oldest(entry.clone());
     entry
 }
 

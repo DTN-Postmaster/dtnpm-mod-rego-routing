@@ -10,8 +10,9 @@ use dtnpm_core::config::{HamConfig, WebConfig};
 use dtnpm_core::internal_storage::InternalStorage;
 use dtnpm_core::log_buffer::LogBuffer;
 use dtnpm_core::routing::RouteManager;
+use dtnpm_core::secure_fs::{DEFAULT_MAX_TOKEN_FILE_BYTES, resolve_cli_token};
 use dtnpm_core::security::DirectionalKeyStore;
-use dtnpm_core::{BpaClient, GrpcBpaClient, ServiceTracker};
+use dtnpm_core::{BpaClient, ExposeSecret, GrpcBpaClient, SecretString, ServiceTracker};
 use dtnpm_mod_rego_routing::{RegoRoutingConfig, RegoRoutingModule};
 use dtnpm_web_core::{
     ModuleContext, WebBundleInjector, WebModule, register_modules, start_web_server,
@@ -56,7 +57,7 @@ struct Args {
 
     /// Optional Bearer authentication token for protected gRPC BPA endpoints (deprecated: prefer --token-file)
     #[arg(long, env = "DTN_HDY_TOKEN")]
-    token: Option<String>,
+    token: Option<SecretString>,
 
     /// Path to a file containing the Bearer authentication token for protected gRPC BPA endpoints
     #[arg(long, env = "DTN_HDY_TOKEN_FILE")]
@@ -120,10 +121,10 @@ async fn main() -> anyhow::Result<()> {
         )?
     };
 
-    let auth_token = resolve_token(args.token.as_deref(), args.token_file.as_deref())?;
+    let auth_token = resolve_token(args.token, args.token_file.as_deref())?;
     let grpc_bpa = Arc::new(GrpcBpaClient::with_auth(
         args.bpa_grpc,
-        auth_token.as_deref(),
+        auth_token.as_ref().map(ExposeSecret::expose_secret),
         args.socket.as_deref(),
     ));
     let bpa_reg: Arc<dyn BpaRegistration> = grpc_bpa.clone().as_registration();
@@ -177,38 +178,34 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn resolve_token(token: Option<&str>, token_file: Option<&Path>) -> anyhow::Result<Option<String>> {
-    if let Some(path) = token_file {
-        let raw = std::fs::read_to_string(path)
-            .map_err(|e| anyhow::anyhow!("Failed to read token file '{}': {e}", path.display()))?;
-        let trimmed = raw.trim().to_string();
-        if trimmed.is_empty() {
-            anyhow::bail!("Token file '{}' is empty", path.display());
-        }
-        return Ok(Some(trimmed));
-    }
-    if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
-        warn!("Passing token via CLI argument is deprecated for security; prefer --token-file");
-        return Ok(Some(tok.trim().to_string()));
-    }
-    Ok(None)
+fn resolve_token(
+    token: Option<SecretString>,
+    token_file: Option<&Path>,
+) -> anyhow::Result<Option<SecretString>> {
+    resolve_cli_token(token, token_file, DEFAULT_MAX_TOKEN_FILE_BYTES)
 }
 
 #[cfg(test)]
 mod tests {
     use super::resolve_token;
+    use dtnpm_core::{ExposeSecret, SecretString};
 
     #[test]
     fn resolve_token_reads_and_trims_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("token");
         std::fs::write(&path, "  super-secret-token\n").expect("write");
-        let resolved = resolve_token(None, Some(&path)).expect("resolve");
-        assert_eq!(resolved.as_deref(), Some("super-secret-token"));
+        let resolved = resolve_token(None, Some(&path))
+            .expect("resolve")
+            .expect("some token");
+        assert_eq!(resolved.expose_secret(), "super-secret-token");
+        let dbg = format!("{resolved:?}");
+        assert!(!dbg.contains("super-secret-token"));
+        assert!(dbg.contains("REDACTED"));
     }
 
     #[test]
-    fn resolve_token_rejects_empty_or_missing_file() {
+    fn resolve_token_rejects_empty_missing_and_symlink_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let empty = dir.path().join("empty");
         std::fs::write(&empty, "   \n").expect("write");
@@ -216,5 +213,19 @@ mod tests {
 
         let missing = dir.path().join("missing");
         assert!(resolve_token(None, Some(&missing)).is_err());
+
+        #[cfg(unix)]
+        {
+            let real = dir.path().join("real");
+            let link = dir.path().join("link");
+            std::fs::write(&real, "secret-token\n").expect("write");
+            std::os::unix::fs::symlink(&real, &link).expect("symlink");
+            assert!(resolve_token(None, Some(&link)).is_err());
+        }
+
+        let inline = resolve_token(Some(SecretString::from("  inline-tok  ")), None)
+            .expect("inline resolve")
+            .expect("some inline");
+        assert_eq!(inline.expose_secret(), "inline-tok");
     }
 }

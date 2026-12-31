@@ -16,6 +16,7 @@ done
 RUN_RUST_CHECKS=true
 RUN_FRONTEND_AUDIT=true
 RUN_DOC_LINKS=true
+RUN_WORKFLOW_AUDIT=true
 if [ "$STAGED_ONLY" = true ] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     STAGED_FILES=$(git diff --cached --name-only --diff-filter=ACMR)
     if [ -z "$STAGED_FILES" ] || ! echo "$STAGED_FILES" | grep -qE '(^|/)(Cargo\.toml|Cargo\.lock|deny\.toml|rust-toolchain\.toml|build\.rs|\.cargo/.*|.*\.rs|policies/.*\.rego)$'; then
@@ -27,20 +28,23 @@ if [ "$STAGED_ONLY" = true ] && git rev-parse --is-inside-work-tree >/dev/null 2
     if [ -z "$STAGED_FILES" ] || ! echo "$STAGED_FILES" | grep -qE '\.md$'; then
         RUN_DOC_LINKS=false
     fi
+    if [ -z "$STAGED_FILES" ] || ! echo "$STAGED_FILES" | grep -qE '^\.github/workflows/.*\.ya?ml$'; then
+        RUN_WORKFLOW_AUDIT=false
+    fi
 fi
 
 if [ "$RUN_RUST_CHECKS" = true ]; then
-    echo "=== [1/9] Formatting check (cargo fmt) ==="
+    echo "=== [1/10] Formatting check (cargo fmt) ==="
     cargo fmt --all -- --check
 
-    echo "=== [2/9] Clippy lints (production strict + test warnings) ==="
+    echo "=== [2/10] Clippy lints (production strict + test warnings) ==="
     cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used -D clippy::panic
     cargo clippy --workspace --tests -- -W clippy::all
 else
-    echo "=== [1/9] & [2/9] Skipping Rust fmt & clippy (no staged Rust/config files) ==="
+    echo "=== [1/10] & [2/10] Skipping Rust fmt & clippy (no staged Rust/config files) ==="
 fi
 
-echo "=== [3/9] Secrets scan (gitleaks) ==="
+echo "=== [3/10] Secrets scan (gitleaks) ==="
 if command -v gitleaks >/dev/null 2>&1; then
     if [ "$STAGED_ONLY" = true ]; then
         gitleaks git --pre-commit --staged --no-banner --redact --config .gitleaks.toml .
@@ -55,7 +59,7 @@ else
 fi
 
 if [ "$RUN_RUST_CHECKS" = true ]; then
-    echo "=== [4/9] Rust vulnerability audit (cargo-audit) ==="
+    echo "=== [4/10] Rust vulnerability audit (cargo-audit) ==="
     if command -v cargo-audit >/dev/null 2>&1 || cargo audit --version >/dev/null 2>&1; then
         if AUDIT_OUT=$(cargo audit 2>&1); then
             echo "$AUDIT_OUT"
@@ -73,7 +77,7 @@ if [ "$RUN_RUST_CHECKS" = true ]; then
         echo "[WARN] cargo-audit not found; skipping"
     fi
 
-    echo "=== [5/9] Supply-chain & license check (cargo-deny) ==="
+    echo "=== [5/10] Supply-chain & license check (cargo-deny) ==="
     if command -v cargo-deny >/dev/null 2>&1 || cargo deny --version >/dev/null 2>&1; then
         if DENY_OUT=$(cargo deny check 2>&1); then
             echo "$DENY_OUT"
@@ -91,11 +95,11 @@ if [ "$RUN_RUST_CHECKS" = true ]; then
         echo "[WARN] cargo-deny not found; skipping"
     fi
 else
-    echo "=== [4/9] & [5/9] Skipping Rust audit & deny (no staged Rust/config files) ==="
+    echo "=== [4/10] & [5/10] Skipping Rust audit & deny (no staged Rust/config files) ==="
 fi
 
 if [ "$RUN_FRONTEND_AUDIT" = true ]; then
-    echo "=== [6/9] Frontend dependency audit ==="
+    echo "=== [6/10] Frontend dependency audit ==="
     if [ -f "ui/package.json" ]; then
         if command -v pnpm >/dev/null 2>&1; then
             if ! (cd ui && pnpm audit --prod --audit-level=high); then
@@ -115,11 +119,11 @@ if [ "$RUN_FRONTEND_AUDIT" = true ]; then
         echo "No ui/package.json present; skipping frontend audit."
     fi
 else
-    echo "=== [6/9] Skipping frontend dependency audit (no staged ui/package.json or pnpm-lock.yaml) ==="
+    echo "=== [6/10] Skipping frontend dependency audit (no staged ui/package.json or pnpm-lock.yaml) ==="
 fi
 
 if [ "$RUN_DOC_LINKS" = true ]; then
-    echo "=== [7/9] Documentation link check (check-doc-links.py) ==="
+    echo "=== [7/10] Documentation link check (check-doc-links.py) ==="
     if [ -f "scripts/check-doc-links.py" ]; then
         if command -v python3 >/dev/null 2>&1; then
             if [ "$STAGED_ONLY" = true ]; then
@@ -135,10 +139,10 @@ if [ "$RUN_DOC_LINKS" = true ]; then
         fi
     fi
 else
-    echo "=== [7/9] Skipping documentation link check (no staged .md files) ==="
+    echo "=== [7/10] Skipping documentation link check (no staged .md files) ==="
 fi
 
-echo "=== [8/9] ADR & anti-regression invariants (check-adr-invariants.py) ==="
+echo "=== [8/10] ADR & anti-regression invariants (check-adr-invariants.py) ==="
 if [ -f "scripts/check-adr-invariants.py" ]; then
     if command -v python3 >/dev/null 2>&1; then
         if [ "$STAGED_ONLY" = true ]; then
@@ -154,7 +158,7 @@ if [ -f "scripts/check-adr-invariants.py" ]; then
     fi
 fi
 
-echo "=== [9/9] Cross-repo duplication & parity check (check-parity.py) ==="
+echo "=== [9/10] Cross-repo duplication & parity check (check-parity.py) ==="
 if [ -f "scripts/check-parity.py" ]; then
     if command -v python3 >/dev/null 2>&1; then
         if [ "$STAGED_ONLY" = true ]; then
@@ -168,6 +172,24 @@ if [ -f "scripts/check-parity.py" ]; then
     else
         echo "[WARN] python3 not found; skipping cross-repo parity check"
     fi
+fi
+
+if [ "$RUN_WORKFLOW_AUDIT" = true ]; then
+    echo "=== [10/10] GitHub Actions workflow security audit (zizmor) ==="
+    if [ -d ".github/workflows" ]; then
+        if command -v zizmor >/dev/null 2>&1; then
+            zizmor --offline .github/workflows
+        elif [ "$STRICT" = true ] && { [ -n "${CI:-}" ] || [ "$STAGED_ONLY" != true ]; }; then
+            echo "ERROR: zizmor not found in PATH" >&2
+            exit 1
+        else
+            echo "[WARN] zizmor not found; skipping GitHub Actions workflow audit locally"
+        fi
+    else
+        echo "No .github/workflows directory present; skipping workflow audit."
+    fi
+else
+    echo "=== [10/10] Skipping GitHub Actions workflow audit (no staged .github/workflows files) ==="
 fi
 
 echo "=== All security and quality checks passed! ==="

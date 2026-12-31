@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use dtnpm_core::bounded::BoundedSet;
 use hardy_async::async_trait;
 use hardy_bpa::routing::{RouteAction, RoutingAgent, RoutingSink};
 use hardy_bpv7::{bundle::Bundle, eid::Eid, eid::NodeId, status_report::ReasonCode};
@@ -158,25 +159,18 @@ impl RoutingAgent for RegoRoutingAgent {
         let cmd_sink = sink_arc.clone();
         tokio::spawn(async move {
             const MAX_INSTALLED_ROUTES: usize = 4096;
-            let mut installed: HashSet<(Eid, RouteAction)> = HashSet::new();
-            let mut order: std::collections::VecDeque<(Eid, RouteAction)> =
-                std::collections::VecDeque::new();
+            let mut installed: BoundedSet<String> = BoundedSet::new(MAX_INSTALLED_ROUTES);
             while let Some(cmd) = rx.recv().await {
                 match cmd {
                     DynamicRouteCommand::Add {
                         pattern: pattern_eid,
                         action,
                     } => {
-                        let key = (pattern_eid.clone(), action.clone());
-                        if !installed.insert(key.clone()) {
+                        let key = format!("{pattern_eid:?}|{action:?}");
+                        if installed.contains(&key) {
                             continue;
                         }
-                        order.push_back(key);
-                        if order.len() > MAX_INSTALLED_ROUTES
-                            && let Some(oldest) = order.pop_front()
-                        {
-                            installed.remove(&oldest);
-                        }
+                        installed.insert_evicting(key);
                         let pattern: EidPattern = pattern_eid.into();
                         match cmd_sink
                             .add_route(pattern.clone(), action.clone(), DEFAULT_REGO_ROUTE_PRIORITY)
@@ -203,7 +197,7 @@ impl RoutingAgent for RegoRoutingAgent {
                         pattern: pattern_eid,
                         action,
                     } => {
-                        let key = (pattern_eid.clone(), action.clone());
+                        let key = format!("{pattern_eid:?}|{action:?}");
                         installed.remove(&key);
                         let pattern: EidPattern = pattern_eid.into();
                         match cmd_sink
