@@ -1,8 +1,10 @@
 //! OPA / Rego policy compilation and evaluation powered by `regorus`.
 
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
+use dtnpm_core::secure_fs::open_regular_nofollow;
 use serde::{Deserialize, Serialize};
 
 use crate::blocks::PolicyMutation;
@@ -111,12 +113,46 @@ impl PolicySources {
 
 fn load_if_exists(dir: &Path, filename: &str, dest: &mut String) -> Result<(), RegoRoutingError> {
     let candidate = dir.join(filename);
-    if !candidate.exists() {
-        return Ok(());
+    let file = match open_regular_nofollow(&candidate) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(RegoRoutingError::InvalidConfig(format!(
+                "Failed to open Rego override file {}: {e}",
+                candidate.display()
+            )));
+        }
+    };
+
+    let meta = file.metadata().map_err(|e| {
+        RegoRoutingError::InvalidConfig(format!(
+            "Failed to inspect Rego override file {}: {e}",
+            candidate.display()
+        ))
+    })?;
+    if meta.len() > MAX_POLICY_BYTES as u64 {
+        return Err(RegoRoutingError::InvalidConfig(format!(
+            "Policy '{filename}' exceeds maximum size of {MAX_POLICY_BYTES} bytes"
+        )));
     }
-    let content = std::fs::read_to_string(&candidate).map_err(|e| {
+
+    let mut buf = Vec::new();
+    let limit = (MAX_POLICY_BYTES as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut buf).map_err(|e| {
         RegoRoutingError::InvalidConfig(format!(
             "Failed to read Rego override file {}: {e}",
+            candidate.display()
+        ))
+    })?;
+    if buf.len() > MAX_POLICY_BYTES {
+        return Err(RegoRoutingError::InvalidConfig(format!(
+            "Policy '{filename}' exceeds maximum size of {MAX_POLICY_BYTES} bytes"
+        )));
+    }
+
+    let content = String::from_utf8(buf).map_err(|e| {
+        RegoRoutingError::InvalidConfig(format!(
+            "Rego override file {} is not valid UTF-8: {e}",
             candidate.display()
         ))
     })?;
@@ -361,4 +397,36 @@ fn eval_compiled(
     input: &serde_json::Value,
 ) -> Result<RegoDecision, RegoRoutingError> {
     eval_compiled_json(policy, input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_dir_rejects_oversized_and_symlink_policy_overrides() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Oversized policy file rejected before full allocation
+        let oversized = dir.path().join("ingress.rego");
+        std::fs::write(&oversized, vec![b' '; MAX_POLICY_BYTES + 16]).expect("write oversized");
+        let err = PolicySources::from_dir_or_default(Some(dir.path()))
+            .expect_err("oversized override must fail");
+        assert!(err.to_string().contains("exceeds maximum size"));
+        std::fs::remove_file(&oversized).expect("cleanup");
+
+        #[cfg(unix)]
+        {
+            let real = dir.path().join("real_ingress.rego");
+            std::fs::write(&real, EMBEDDED_INGRESS_REGO).expect("write real");
+            let link = dir.path().join("ingress.rego");
+            std::os::unix::fs::symlink(&real, &link).expect("symlink");
+            let err = PolicySources::from_dir_or_default(Some(dir.path()))
+                .expect_err("symlink override must fail");
+            assert!(
+                err.to_string()
+                    .contains("Failed to open Rego override file")
+            );
+        }
+    }
 }

@@ -245,3 +245,60 @@ async fn web_api_ansrvr_groups_lifecycle() {
     assert_eq!(after_groups[0].members.len(), 1);
     assert_eq!(after_groups[0].members[0].member_node_eid, "dtn://peerb/");
 }
+
+#[tokio::test]
+async fn web_api_internal_errors_do_not_leak_sqlite_details() {
+    let module = Arc::new(RegoRoutingModule::new().expect("create module"));
+    let srv = TestServerBuilder::new()
+        .node_id("dtn://node-a/")
+        .callsign("F4TEST-1")
+        .with_module(module)
+        .build()
+        .await
+        .expect("build test server");
+
+    // Break rego_blacklist table to trigger an internal SQLite error
+    {
+        let conn_arc = srv.ctx.internal_storage.connection();
+        let conn = conn_arc.lock().expect("lock sqlite");
+        conn.execute_batch("DROP TABLE rego_blacklist;")
+            .expect("drop rego_blacklist");
+    }
+
+    let list_res = srv.get("/api/rego_routing/v1/blacklist").await;
+    assert_eq!(list_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let list_body = axum::body::to_bytes(list_res.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    let list_text = String::from_utf8_lossy(&list_body);
+    assert!(
+        !list_text.contains("rego_blacklist") && !list_text.contains("no such table"),
+        "GET /blacklist 500 leaked internal details: {list_text}"
+    );
+    let list_json: Value = serde_json::from_slice(&list_body).expect("json");
+    assert_eq!(
+        list_json,
+        serde_json::json!({ "error": "Internal server error" })
+    );
+
+    let create_res = srv
+        .post_json(
+            "/api/rego_routing/v1/blacklist",
+            serde_json::json!({ "eid_pattern": "dtn://spam/*", "reason": "test" }),
+        )
+        .await;
+    assert_eq!(create_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let create_body = axum::body::to_bytes(create_res.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    let create_text = String::from_utf8_lossy(&create_body);
+    assert!(
+        !create_text.contains("rego_blacklist") && !create_text.contains("no such table"),
+        "POST /blacklist 500 leaked internal details: {create_text}"
+    );
+    let create_json: Value = serde_json::from_slice(&create_body).expect("json");
+    assert_eq!(
+        create_json,
+        serde_json::json!({ "error": "Internal server error" })
+    );
+}

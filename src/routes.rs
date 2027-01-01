@@ -72,6 +72,10 @@ pub struct PolicyStatusResponse {
 type ApiErr = (StatusCode, Json<serde_json::Value>);
 
 fn err_response(status: StatusCode, msg: impl std::fmt::Display) -> ApiErr {
+    if status.is_server_error() {
+        tracing::error!(status = %status, error = %msg, "Rego routing API internal error");
+        return (status, Json(json!({ "error": "Internal server error" })));
+    }
     (status, Json(json!({ "error": msg.to_string() })))
 }
 
